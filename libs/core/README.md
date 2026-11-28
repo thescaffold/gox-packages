@@ -22,6 +22,7 @@ Go library of cross-cutting concerns for Goose-based microservices.
 | `image` | SVG generator (solid, gradient, pixel variants) |
 | `module` | `CoreModule` — wires all above services into a single goose module |
 | `response` | Typed response helpers: `Success`, `NotFound`, `Unauthorized`, `Paginated`, etc. |
+| `services/kvcache` | `CacheBackend` over Goose's `kv` module: the cache in the application's database, shared by every process on it (`CoreConfig.CacheKV`) |
 | `security` | `Hash`/`Compare` (bcrypt), `GenerateHmac` (SHA-256) |
 | `utils` | UUID, time, money, random, type coercion, validation helpers |
 | `ws` | WebSocket hub: namespaces and rooms, presence, a pub/sub `Adapter` for several nodes (`MemoryAdapter` in process), origin check, per-room (`AuthorizeJoin`) and per-message (`AuthorizeMessage`) authorization |
@@ -36,6 +37,20 @@ module.New(module.CoreConfig{
     HMACKey: os.Getenv("HMAC_KEY"),
 })
 ```
+
+### A cache shared by several processes
+
+The services (one-time codes, throttling, locks, and the apps that use `CacheBackend`, such as identity's sign-up) default to `MemoryBackend`: one copy per process. A server that runs several processes on one database (web replicas behind a load balancer) sets `CacheKV`. The cache then lives in Goose's `kv` table (`KVStore`), where SetNX, GetSet and Incr are exact across processes:
+
+```go
+module.New(module.CoreConfig{
+    HMACKey: os.Getenv("HMAC_KEY"),
+    // the application's sql.Root supplies the database; clean up in one process only
+    CacheKV: &kv.Config{Group: "core-cache", CleanupInterval: 5 * time.Minute},
+})
+```
+
+The module imports `kv.Root(CacheKV)` itself, and `DefaultTTL` is ignored. A failed call is logged and fails safe: a read is a miss, a lock looks held, and `Incr` returns 0, so a rate limit lets the request through. `TTL` is in whole seconds.
 
 ## Auth Middleware
 

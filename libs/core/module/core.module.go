@@ -3,6 +3,7 @@ package module
 import (
 	"time"
 
+	"github.com/awesome-goose/goose/modules/kv"
 	"github.com/awesome-goose/goose/types"
 	ntxctx "github.com/thescaffold/gox-packages/libs/core/context"
 	"github.com/thescaffold/gox-packages/libs/core/events"
@@ -11,6 +12,7 @@ import (
 	"github.com/thescaffold/gox-packages/libs/core/i18n"
 	"github.com/thescaffold/gox-packages/libs/core/image"
 	"github.com/thescaffold/gox-packages/libs/core/services"
+	"github.com/thescaffold/gox-packages/libs/core/services/kvcache"
 	batchsvc "github.com/thescaffold/gox-packages/libs/core/services/batch"
 	markersvc "github.com/thescaffold/gox-packages/libs/core/services/marker"
 	mediasvc "github.com/thescaffold/gox-packages/libs/core/services/media"
@@ -31,6 +33,14 @@ type CoreConfig struct {
 	BaseURL string
 	// Cache is an optional cache backend; an in-memory backend is used when nil.
 	Cache services.CacheBackend
+	// CacheKV, when set and Cache is nil, keeps the cache in Goose's kv module on the
+	// application's database (services/kvcache), so every process on that database shares it:
+	// what one web replica writes (a pending registration, a one-time code, OAuth state, a lock, a
+	// rate counter), the next reads. The module imports kv.Root(CacheKV) itself, and the
+	// application's sql.Root supplies the database. Its DefaultTTL is ignored, because a cache
+	// write with no ttl never expires. Set CleanupInterval in one process only (the others leave
+	// it 0); reads ignore expired rows either way. TTL is in whole seconds.
+	CacheKV *kv.Config
 	// AuthorizeWS is the JWT validator for incoming WebSocket connections.
 	// Pass nil to allow all connections.
 	AuthorizeWS ws.AuthorizeFn
@@ -60,10 +70,20 @@ type CoreModule struct {
 	// and Boot all share the same singleton instances.
 	media *mediasvc.Service
 	lang  *i18n.Service
+	// kvCache is the CacheKV backend, attached to the container in Configure.
+	kvCache *kvcache.Backend
 }
 
 // New creates a CoreModule with the given configuration.
 func New(cfg CoreConfig) *CoreModule {
+	var kvCache *kvcache.Backend
+	if cfg.Cache == nil && cfg.CacheKV != nil {
+		c := *cfg.CacheKV
+		c.DefaultTTL = 0
+		cfg.CacheKV = &c
+		kvCache = kvcache.New()
+		cfg.Cache = kvCache
+	}
 	if cfg.Cache == nil {
 		cfg.Cache = services.NewMemoryBackend()
 	}
@@ -71,10 +91,16 @@ func New(cfg CoreConfig) *CoreModule {
 	// The translation Service reads YAML through the MediaService cache, exactly
 	// like the TS translate() reading via mediaService.get(path).
 	lang := i18n.NewService(i18n.MediaLoader{Store: media})
-	return &CoreModule{cfg: cfg, media: media, lang: lang}
+	return &CoreModule{cfg: cfg, media: media, lang: lang, kvCache: kvCache}
 }
 
-func (m *CoreModule) Imports() []types.Module { return nil }
+// Imports is kv's root module when the cache is on kv (CacheKV).
+func (m *CoreModule) Imports() []types.Module {
+	if m.kvCache != nil {
+		return []types.Module{kv.Root(m.cfg.CacheKV)}
+	}
+	return nil
+}
 
 // Configure registers the configured (or default in-memory) cache backend as
 // a container binding under the services.CacheBackend interface itself.
@@ -90,6 +116,9 @@ func (m *CoreModule) Imports() []types.Module { return nil }
 // its declaration is created, regardless of whether it imports CoreModule
 // directly or transitively.
 func (m *CoreModule) Configure(container types.Container) error {
+	if m.kvCache != nil {
+		m.kvCache.Attach(container)
+	}
 	return container.Register(
 		func() services.CacheBackend {
 			return m.cfg.Cache
