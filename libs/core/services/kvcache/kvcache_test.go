@@ -231,12 +231,12 @@ func TestBackend(t *testing.T) {
 		}
 	})
 
-	t.Run("not attached, or no kv bindings: fails safe", func(t *testing.T) {
+	t.Run("not attached, no kv bindings, or a store with no database: fails safe", func(t *testing.T) {
 		for name, be := range map[string]*Backend{"unattached": New(), "empty container": func() *Backend {
 			x := New()
 			x.Attach(core.NewContainer())
 			return x
-		}()} {
+		}(), "kv processed before sql.Root": From(&kv.KV{})} {
 			be.Set("k", "v", time.Minute)
 			be.Del("k")
 			if _, ok := be.Get("k"); ok || be.Setnx("k", "v", time.Minute) || be.Getset("k", "v", 0) != "" || be.Incr("k") != 0 || be.TTL("k") != 0 {

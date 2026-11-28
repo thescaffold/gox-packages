@@ -9,7 +9,10 @@
 //
 // A kv.KV gets its database from the container, so a Backend is made first (the services take
 // it when the module is built) and attached to the container in the module's Configure. It
-// makes its kv.KV through the container on first use, after the kernel has booted kv's module.
+// takes the container's kv.KV on first use, after the kernel has booted. The host imports
+// kv.Root after its sql.Root: Goose shares the first declaration of a type, so a kv (or any
+// sql.Child) processed before the root gets a store with no database. A store like that
+// fails safe here, with an error saying so, instead of panicking.
 //
 // CacheBackend has no errors. A failed call is logged and fails safe:
 //   - a read is a miss;
@@ -81,6 +84,28 @@ func fail(op string, err error) {
 	slog.Error("cache: "+op+" failed", "err", err)
 }
 
+// do runs f on the store, logging any error or panic (a kv.KV with no database panics) and
+// reporting whether f succeeded.
+func (b *Backend) do(op string, f func(*kv.KV) error) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			fail(op, fmt.Errorf("the kv store has no database (import kv.Root after sql.Root): %v", r))
+			ok = false
+		}
+	}()
+	s, err := b.kv()
+	if err == nil {
+		err = f(s)
+	}
+	if err != nil {
+		if !missing(err) {
+			fail(op, err)
+		}
+		return false
+	}
+	return true
+}
+
 // text is a stored value as the string CacheBackend deals in. Values written here are strings.
 // IncrBy writes JSON numbers, which come back as float64.
 func text(v any) string {
@@ -112,112 +137,65 @@ func ttls(ttl time.Duration) []time.Duration {
 }
 
 func (b *Backend) Get(key string) (string, bool) {
-	s, err := b.kv()
-	if err != nil {
-		fail("get", err)
-		return "", false
-	}
-	v, err := s.Get(key)
-	if err != nil {
-		if !missing(err) {
-			fail("get", err)
-		}
+	var v any
+	if !b.do("get", func(s *kv.KV) (err error) { v, err = s.Get(key); return }) {
 		return "", false
 	}
 	return text(v), true
 }
 
 func (b *Backend) Set(key, value string, ttl time.Duration) {
-	s, err := b.kv()
-	if err == nil {
-		err = s.Set(key, value, ttls(ttl)...)
-	}
-	if err != nil {
-		fail("set", err)
-	}
+	b.do("set", func(s *kv.KV) error { return s.Set(key, value, ttls(ttl)...) })
 }
 
 func (b *Backend) Del(key string) {
-	s, err := b.kv()
-	if err == nil {
-		_, err = s.Del(key)
-	}
-	if err != nil {
-		fail("del", err)
-	}
+	b.do("del", func(s *kv.KV) error { _, err := s.Del(key); return err })
 }
 
 func (b *Backend) Setnx(key, value string, ttl time.Duration) bool {
-	s, err := b.kv()
-	if err != nil {
-		fail("setnx", err)
-		return false
-	}
-	ok, err := s.SetNX(key, value, ttls(ttl)...)
-	if err != nil {
-		fail("setnx", err)
-		return false
-	}
-	return ok
+	var set bool
+	return b.do("setnx", func(s *kv.KV) (err error) { set, err = s.SetNX(key, value, ttls(ttl)...); return }) && set
 }
 
 func (b *Backend) Getset(key, value string, ttl time.Duration) string {
-	s, err := b.kv()
-	if err != nil {
-		fail("getset", err)
-		return ""
-	}
-	prev, err := s.GetSet(key, value, ttls(ttl)...)
-	if err != nil {
-		fail("getset", err)
+	var prev any
+	if !b.do("getset", func(s *kv.KV) (err error) { prev, err = s.GetSet(key, value, ttls(ttl)...); return }) {
 		return ""
 	}
 	return text(prev)
 }
 
 // Incr adds one, as MemoryBackend: a missing or expired key becomes 1 with no expiry, and a
-// live key keeps its expiry. A value that isn't an integer starts again at 1, as
-// MemoryBackend does, where kv would refuse it.
+// live key keeps its expiry. A value that isn't an integer starts again at 1 with no expiry,
+// as MemoryBackend does, where kv would refuse it.
 func (b *Backend) Incr(key string) int64 {
-	s, err := b.kv()
-	if err != nil {
-		fail("incr", err)
-		return 0
-	}
-	n, err := s.Incr(key)
-	if err != nil && !missing(err) {
-		if _, perr := strconv.ParseInt(text(b.peek(s, key)), 10, 64); perr != nil {
-			// not an integer: start again at 1, keeping no expiry (MemoryBackend's reset)
-			if err = s.Set(key, "1"); err == nil {
-				return 1
-			}
+	var n int64
+	ok := b.do("incr", func(s *kv.KV) error {
+		var err error
+		if n, err = s.Incr(key); err == nil {
+			return nil
 		}
-		fail("incr", err)
+		v, gerr := s.Get(key)
+		if gerr != nil {
+			return err
+		}
+		if _, perr := strconv.ParseInt(text(v), 10, 64); perr == nil {
+			return err
+		}
+		n = 1
+		return s.Set(key, "1")
+	})
+	if !ok {
 		return 0
 	}
 	return n
 }
 
-func (b *Backend) peek(s *kv.KV, key string) any {
-	v, _ := s.Get(key)
-	return v
-}
-
-// TTL is the key's remaining lifetime, or 0 when it is missing, expired or has no expiry.
+// TTL is the key's remaining lifetime, or 0 when it is missing, expired or has no expiry
+// (kv's -2 and -1). Whole seconds.
 func (b *Backend) TTL(key string) time.Duration {
-	s, err := b.kv()
-	if err != nil {
-		fail("ttl", err)
-		return 0
-	}
-	n, err := s.TTL(key)
-	if err != nil {
-		if !missing(err) {
-			fail("ttl", err)
-		}
-		return 0
-	}
-	if n <= 0 {
+	var n int64
+	if !b.do("ttl", func(s *kv.KV) (err error) { n, err = s.TTL(key); return }) || n <= 0 {
 		return 0
 	}
 	return time.Duration(n) * time.Second

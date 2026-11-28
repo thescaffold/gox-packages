@@ -3,7 +3,6 @@ package module
 import (
 	"time"
 
-	"github.com/awesome-goose/goose/modules/kv"
 	"github.com/awesome-goose/goose/types"
 	ntxctx "github.com/thescaffold/gox-packages/libs/core/context"
 	"github.com/thescaffold/gox-packages/libs/core/events"
@@ -33,14 +32,14 @@ type CoreConfig struct {
 	BaseURL string
 	// Cache is an optional cache backend; an in-memory backend is used when nil.
 	Cache services.CacheBackend
-	// CacheKV, when set and Cache is nil, keeps the cache in Goose's kv module on the
+	// CacheKV, when true and Cache is nil, keeps the cache in Goose's kv module on the
 	// application's database (services/kvcache), so every process on that database shares it:
 	// what one web replica writes (a pending registration, a one-time code, OAuth state, a lock, a
-	// rate counter), the next reads. The module imports kv.Root(CacheKV) itself, and the
-	// application's sql.Root supplies the database. Its DefaultTTL is ignored, because a cache
-	// write with no ttl never expires. Set CleanupInterval in one process only (the others leave
-	// it 0); reads ignore expired rows either way. TTL is in whole seconds.
-	CacheKV *kv.Config
+	// rate counter), the next reads. The host imports kv.Root after its sql.Root. Goose shares the
+	// first declaration of a type, so kv processed before the root has no database, and every
+	// call fails safe with an error that says so. Leave kv's DefaultTTL 0, because a cache write
+	// with no ttl never expires. Set CleanupInterval in one process only. TTL is in whole seconds.
+	CacheKV bool
 	// AuthorizeWS is the JWT validator for incoming WebSocket connections.
 	// Pass nil to allow all connections.
 	AuthorizeWS ws.AuthorizeFn
@@ -77,10 +76,7 @@ type CoreModule struct {
 // New creates a CoreModule with the given configuration.
 func New(cfg CoreConfig) *CoreModule {
 	var kvCache *kvcache.Backend
-	if cfg.Cache == nil && cfg.CacheKV != nil {
-		c := *cfg.CacheKV
-		c.DefaultTTL = 0
-		cfg.CacheKV = &c
+	if cfg.Cache == nil && cfg.CacheKV {
 		kvCache = kvcache.New()
 		cfg.Cache = kvCache
 	}
@@ -94,13 +90,7 @@ func New(cfg CoreConfig) *CoreModule {
 	return &CoreModule{cfg: cfg, media: media, lang: lang, kvCache: kvCache}
 }
 
-// Imports is kv's root module when the cache is on kv (CacheKV).
-func (m *CoreModule) Imports() []types.Module {
-	if m.kvCache != nil {
-		return []types.Module{kv.Root(m.cfg.CacheKV)}
-	}
-	return nil
-}
+func (m *CoreModule) Imports() []types.Module { return nil }
 
 // Configure registers the configured (or default in-memory) cache backend as
 // a container binding under the services.CacheBackend interface itself.
