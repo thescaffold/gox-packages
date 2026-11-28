@@ -14,7 +14,7 @@ No dependencies beyond the standard library.
 ## Drivers
 
 - **`Local`**: configured keys (`KMS_LOCAL_KEYS=id:base64,…`); rotate by listing several and naming the current one (`KMS_LOCAL_CURRENT`).
-- **`Transit`**: the transit secrets engine of OpenBao or HashiCorp Vault (the same HTTP API). The key never leaves the server: `Wrap` is `encrypt`, `Unwrap` is `decrypt`. Cloud KMS drivers implement the same `KMS` interface.
+- **`Transit`**: the transit secrets engine of OpenBao or HashiCorp Vault (the same HTTP API). The key never leaves the server: `Wrap` is `encrypt`, `Unwrap` is `decrypt`, and with an asymmetric key `Sign` is `sign` (see Signing). Cloud KMS drivers implement the same `KMS` interface.
 
 ### Transit
 
@@ -37,6 +37,21 @@ KMS_TRANSIT_KUBERNETES_TOKEN_FILE=…         # default the pod's mounted token
 - **Key ids** are `transit:<mount>/<key>`; the key version is inside the wrapped value (`vault:v3:…`, `WrappedVersion`). `Unwrap` uses the key the id names, so data wrapped under an older key name still unwraps.
 - **Kubernetes auth** logs in once per process (`FromEnv` shares clients with the same settings), again before the token's lease ends, and once more when a request is refused.
 - `Health` (sys/health), `Login`, `Key` and `Probe` give the steps of an install check, each with its own error (`ErrUnavailable`, `ErrDenied`, `ErrUnknownKey`, `ErrConfig`).
+
+### Signing
+
+A `Transit` whose key is asymmetric (ed25519, ecdsa-p256, rsa-2048 and so on) also signs. The private key never leaves the server.
+
+```go
+signer, _ := kms.NewTransit(kms.TransitConfig{Address: addr, Key: "origine-licence", Token: token})
+k, _ := signer.CreateSigningKey(ctx, "ed25519") // once: not exportable, no plaintext backup; an existing key is ErrConfig
+sig, _ := signer.Sign(ctx, payload)             // sig.Version, sig.Bytes (for ed25519, what crypto/ed25519 verifies)
+k, _ = signer.SigningKey(ctx)                   // k.PublicKeys[version]: base64 of the raw key for ed25519, PEM for ecdsa and rsa
+```
+
+- Signing uses its own key, not the wrapping key. Wrap's derived-key rule is about encryption and does not apply.
+- **Policy:** `update` on `<mount>/sign/<key>` and `read` on `<mount>/keys/<key>`. Creating the key also needs `update` on `<mount>/keys/<key>`, which an operator grants once, not the signing process.
+- **Rotation:** `bao write -f transit/keys/<key>/rotate`. New signatures carry the new version, and every version's public key stays readable, so verifiers can list them all.
 
 ## Rotation
 
