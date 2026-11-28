@@ -2,6 +2,7 @@ package crud
 
 import (
 	"fmt"
+	"reflect"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -50,6 +51,14 @@ func UnscopedResources() []string {
 	return out
 }
 
+// resourceKey names a resource by its Name and its entity's full type: two
+// modules may both call a resource "file" with a type file.File (figs, assets
+// and blobs do), and a shorter key let the last one hydrated hide the others.
+func resourceKey[E any](name string) string {
+	t := reflect.TypeOf((*E)(nil)).Elem()
+	return fmt.Sprintf("%s (%s.%s)", name, t.PkgPath(), t.Name())
+}
+
 // tenantEntity is what a goose sql.Entity (or a type embedding one) offers to
 // bind it to a tenant.
 type tenantEntity[E any] interface {
@@ -76,7 +85,7 @@ func (r *CrudResource[E, C, U]) scoped() bool {
 func (r *CrudResource[E, C, U]) register() {
 	registryMu.Lock()
 	defer registryMu.Unlock()
-	registry[fmt.Sprintf("%s (%T)", r.cfg.Name, *new(E))] = r.scoped() || r.cfg.Global
+	registry[resourceKey[E](r.cfg.Name)] = r.scoped() || r.cfg.Global
 }
 
 // guard refuses the request when the tenant guard is on and the resource is
