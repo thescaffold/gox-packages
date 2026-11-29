@@ -51,6 +51,14 @@ func (s *Service) Load(paths []string) error {
 	return nil
 }
 
+// Seed caches body under path without fetching it: translations embedded in the binary
+// (CoreConfig.TranslationFS). A seeded path is never fetched.
+func (s *Service) Seed(path, body string) {
+	s.mu.Lock()
+	s.store[path] = body
+	s.mu.Unlock()
+}
+
 // Get returns the cached body for path, or "" if not loaded.
 func (s *Service) Get(path string) string {
 	s.mu.RLock()

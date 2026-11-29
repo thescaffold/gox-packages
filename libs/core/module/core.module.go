@@ -1,6 +1,8 @@
 package module
 
 import (
+	"io/fs"
+	"strings"
 	"time"
 
 	"github.com/awesome-goose/goose/types"
@@ -59,6 +61,12 @@ type CoreConfig struct {
 	// boot, mirroring the TS app bootstrap calling mediaService.load(paths).
 	// e.g. "translations/en/ntx/apps/assets.yaml".
 	TranslationPaths []string
+	// TranslationFS holds translation YAML in the host's binary (go:embed), at the paths
+	// translate reads ("translations/en/ntx/apps/identity.yaml"). Every .yaml under
+	// translations/ in it is seeded into the MediaService when the module is made, so nothing is
+	// fetched (an air-gapped install, no MediaBaseURL); TranslationPaths it does not hold are
+	// still fetched.
+	TranslationFS fs.FS
 }
 
 // CoreModule wires all gox-packages-core services into a single goose module.
@@ -84,6 +92,9 @@ func New(cfg CoreConfig) *CoreModule {
 		cfg.Cache = services.NewMemoryBackend()
 	}
 	media := mediasvc.New(cfg.MediaBaseURL)
+	if cfg.TranslationFS != nil {
+		seedTranslations(media, cfg.TranslationFS)
+	}
 	// The translation Service reads YAML through the MediaService cache, exactly
 	// like the TS translate() reading via mediaService.get(path).
 	lang := i18n.NewService(i18n.MediaLoader{Store: media})
@@ -169,4 +180,17 @@ func (m *CoreModule) wsHub() *ws.WsService {
 		return m.cfg.WSHub
 	}
 	return ws.New(m.cfg.AuthorizeWS)
+}
+
+// seedTranslations caches every .yaml under translations/ in fsys, by its path.
+func seedTranslations(media *mediasvc.Service, fsys fs.FS) {
+	_ = fs.WalkDir(fsys, "translations", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".yaml") {
+			return nil
+		}
+		if b, err := fs.ReadFile(fsys, p); err == nil {
+			media.Seed(p, string(b))
+		}
+		return nil
+	})
 }
