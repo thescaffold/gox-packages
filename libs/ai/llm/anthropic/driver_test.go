@@ -145,6 +145,12 @@ func TestThinkingAndEffortFollowCapabilities(t *testing.T) {
 		{"claude-sonnet-5", llm.ThinkingOff, llm.EffortLow, `{"type":"disabled"}`, `{"effort":"low"}`},
 		{"claude-sonnet-5", llm.ThinkingProviderDefault, llm.EffortDefault, "", ""},
 		{"claude-haiku-4-5", llm.ThinkingAdaptive, llm.EffortHigh, "", ""}, // a model without either sends neither
+		// Models that refuse thinking "disabled".
+		{"claude-opus-5-5", llm.ThinkingOff, llm.EffortLow, "", `{"effort":"low"}`},
+		{"claude-fable-5-2", llm.ThinkingOff, llm.EffortDefault, "", ""},
+		{"claude-sonnet-5-5", llm.ThinkingOff, llm.EffortLow, `{"type":"between_tools"}`, `{"effort":"low"}`},
+		{"claude-sonnet-5-5", llm.ThinkingOff, llm.EffortMax, "", `{"effort":"max"}`},
+		{"claude-haiku-5-5", llm.ThinkingAdaptive, llm.EffortMedium, `{"display":"omitted","type":"adaptive"}`, `{"effort":"medium"}`},
 	}
 	for _, c := range cases {
 		var cap captured
@@ -236,7 +242,7 @@ func TestUnknownModelIsRejectedNotGuessed(t *testing.T) {
 }
 
 func TestModelFamiliesInheritRules(t *testing.T) {
-	for id, forced := range map[string]bool{"claude-fable-5-1": false, "claude-fable-5": false, "claude-sonnet-5-5": true, "claude-haiku-4-5-20251001": true, "claude-opus-5-5": true} {
+	for id, forced := range map[string]bool{"claude-fable-5-1": false, "claude-fable-5": false, "claude-sonnet-5-5": false, "claude-haiku-4-5-20251001": true, "claude-opus-5-5": false, "claude-opus-5": true, "claude-sonnet-5": true, "claude-haiku-5-5": true} {
 		m, ok := anthropic.Lookup(id)
 		if !ok || m.ID != id || m.SupportsForcedToolChoice != forced || m.Provider != "anthropic" {
 			t.Errorf("%s: %+v ok=%v", id, m, ok)
@@ -251,7 +257,7 @@ func TestModelFamiliesInheritRules(t *testing.T) {
 	if _, ok := anthropic.Lookup("claude-3-opus"); ok {
 		t.Error("an unknown family resolved")
 	}
-	if len(anthropic.Catalog()) != 4 {
+	if len(anthropic.Catalog()) != 8 {
 		t.Errorf("catalog = %d", len(anthropic.Catalog()))
 	}
 }

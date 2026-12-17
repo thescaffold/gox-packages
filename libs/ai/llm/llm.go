@@ -37,10 +37,18 @@ type ModelInfo struct {
 	SupportsVision    bool
 	// SupportsThinking: adaptive thinking is accepted.
 	SupportsThinking bool
+	// ThinkingOff is how a request's ThinkingOff is sent to a model that
+	// thinks: "" turns thinking off outright; ThinkingOffOmit leaves the
+	// setting out, for a model that always thinks and refuses to stop (Fable,
+	// Opus 5.5), so it runs adaptive at the requested effort;
+	// ThinkingOffBetweenTools asks it to think only between tool calls, the
+	// nearest a model that refuses "off" comes to it (Sonnet 5.5).
+	ThinkingOff string
 	// SupportsEffort: the Effort field is honoured.
 	SupportsEffort bool
 	// SupportsForcedToolChoice: ToolChoice "any" and "tool" work. False for
-	// Fable 5.1, where tools are called with "auto" plus an instruction.
+	// Fable 5.1 and later and the 5.5 Opus and Sonnet, where tools are called
+	// with "auto" plus an instruction.
 	SupportsForcedToolChoice bool
 	SupportsStrictTools      bool
 	// ZeroRetentionOK is false for a model that needs provider-side retention
@@ -48,6 +56,12 @@ type ModelInfo struct {
 	// forbid retention.
 	ZeroRetentionOK bool
 }
+
+// ModelInfo.ThinkingOff values.
+const (
+	ThinkingOffOmit         = "omit"
+	ThinkingOffBetweenTools = "between_tools"
+)
 
 // SystemBlock is a part of the system prompt. Stable blocks go first, marked
 // with a CacheHint; volatile ones after.
