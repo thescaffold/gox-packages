@@ -11,6 +11,8 @@ use (
 	./libs/flags
 	./libs/outbox
 	./libs/kms
+	./libs/licence
+	./libs/licence/transit
 	./libs/polylog
 	./libs/prototype
 	./libs/render
