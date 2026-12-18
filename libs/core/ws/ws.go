@@ -28,6 +28,7 @@ package ws
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -93,6 +94,19 @@ func New(authorize AuthorizeFn) *WsService {
 	s.cfg.defaults()
 	s.node = uuid.NewString()
 	s.upgrader = websocket.Upgrader{CheckOrigin: s.checkOrigin}
+	return s
+}
+
+// ErrClosed: the hub takes no connections (Closed).
+var ErrClosed = errors.New("ws: this hub takes no connections")
+
+// Closed is a hub that refuses every connection (401 on the upgrade) and can
+// still Emit, to nobody: the safe default when no authenticator is set.
+func Closed() *WsService {
+	s, _ := NewWithConfig(Config{
+		AuthenticateRequest: func(*http.Request) (map[string]any, error) { return nil, ErrClosed },
+		AllowAnyRoom:        true,
+	})
 	return s
 }
 
