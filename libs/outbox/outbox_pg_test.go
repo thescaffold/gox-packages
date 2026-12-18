@@ -5,6 +5,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -103,5 +104,45 @@ func TestMigrateIsIdempotentOnPostgres(t *testing.T) {
 	}
 	if _, err := Add(db, "x.y", map[string]any{"a": 1}); err != nil {
 		t.Fatalf("the table is not usable: %v", err)
+	}
+}
+
+// PerKey on Postgres: Migrate adds the key column, and the due-and-unblocked
+// query lets other keys past one that is backing off.
+func TestPerKeyOnPostgres(t *testing.T) {
+	dsn := os.Getenv("OUTBOX_TEST_DB_URL")
+	if dsn == "" {
+		t.Skip("OUTBOX_TEST_DB_URL not set; skipping Postgres test")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Migrator().DropTable(&Event{})
+	// A table made before the key column, then migrated: Migrate adds it.
+	if err := db.Exec(`CREATE TABLE "EventOutbox" ("id" varchar(36) PRIMARY KEY, "seq" BIGINT GENERATED ALWAYS AS IDENTITY, "name" varchar(255) NOT NULL,
+		"payload" jsonb, "created_at" timestamptz, "published_at" timestamptz, "attempts" int NOT NULL DEFAULT 0, "next_attempt_at" timestamptz,
+		"last_error" text, "parked" boolean NOT NULL DEFAULT false)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Add(db, "before.migrate", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Migrator().DropTable(&Event{})
+	_ = db.Exec(`DELETE FROM "EventOutbox"`)
+	for _, k := range []string{"a", "a", "b"} {
+		if _, err := AddKeyed(db, "e."+k, k, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	db.Exec(`UPDATE "EventOutbox" SET next_attempt_at = ?, attempts = 1 WHERE seq = (SELECT min(seq) FROM "EventOutbox")`, now.Add(time.Hour))
+	bus := &lockedBus{ids: map[string]int{}}
+	n, err := (&Relay{DB: db, Bus: bus, PerKey: true, Now: func() time.Time { return now }}).Drain(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("published %d (want only key b): %v", n, err)
 	}
 }

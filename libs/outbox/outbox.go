@@ -33,6 +33,10 @@ type Event struct {
 	LastError     *string         `gorm:"type:text" json:"lastError,omitempty"`
 	// Parked rows exceeded MaxAttempts and wait for an operator.
 	Parked bool `gorm:"index" json:"parked"`
+	// Key orders events within a subject (AddKeyed, Relay.PerKey). Empty for
+	// Add, and then left out of the INSERT, so a table made before the
+	// column existed keeps working for callers that never key events.
+	Key string `gorm:"type:varchar(255);not null;default:''" json:"key,omitempty"`
 }
 
 func (Event) TableName() string { return "EventOutbox" }
@@ -64,21 +68,48 @@ func Migrate(db *gorm.DB) error {
 			return err
 		}
 	}
+	for _, s := range KeyDDL {
+		if err := db.Exec(s).Error; err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// KeyDDL adds the ordering key to a Postgres outbox table made before it
+// existed (Migrate runs it; an app that creates the table itself runs it to
+// use AddKeyed or Relay.PerKey). Idempotent.
+var KeyDDL = []string{
+	`ALTER TABLE "EventOutbox" ADD COLUMN IF NOT EXISTS "key" varchar(255) NOT NULL DEFAULT ''`,
+	`CREATE INDEX IF NOT EXISTS "idx_event_outbox_key_pending" ON "EventOutbox" ("key", "seq") WHERE "published_at" IS NULL AND NOT "parked"`,
 }
 
 // Add records an event inside the caller's transaction (tx must be the
 // transaction that makes the change). Rolling the transaction back removes it.
 func Add(tx *gorm.DB, name string, payload any) (string, error) {
+	return AddKeyed(tx, name, "", payload)
+}
+
+// AddKeyed is Add with an ordering key, such as the subject the event is
+// about. With Relay.PerKey, a failing event holds back only later events
+// with its key. The table needs the key column (Migrate, or KeyDDL).
+func AddKeyed(tx *gorm.DB, name, key string, payload any) (string, error) {
 	if name == "" {
 		return "", errors.New("outbox: event name is required")
+	}
+	if len(key) > 255 {
+		return "", errors.New("outbox: key is longer than 255 bytes")
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return "", fmt.Errorf("outbox: payload: %w", err)
 	}
-	e := Event{ID: uuid.NewString(), Name: name, Payload: b, CreatedAt: time.Now(), NextAttemptAt: time.Now()}
-	if err := tx.Create(&e).Error; err != nil {
+	e := Event{ID: uuid.NewString(), Name: name, Payload: b, CreatedAt: time.Now(), NextAttemptAt: time.Now(), Key: key}
+	create := tx
+	if key == "" {
+		create = tx.Omit("Key") // a table without the key column still works
+	}
+	if err := create.Create(&e).Error; err != nil {
 		return "", err
 	}
 	return e.ID, nil
@@ -122,6 +153,12 @@ type Relay struct {
 	MaxAttempts int                             // park after this many failures (default 10)
 	Backoff     func(attempt int) time.Duration // default 1s * 2^(attempt-1), capped at 5m
 	Now         func() time.Time
+	// PerKey orders events per key instead of globally: an event that fails
+	// (or waits out its backoff) holds back only later events with the same
+	// key, so one failing subject does not stall the relay. Events added
+	// without a key share the empty key. Needs the key column (Migrate, or
+	// KeyDDL). Off by default: one global order, as before.
+	PerKey bool
 }
 
 func (r *Relay) now() time.Time {
@@ -164,16 +201,33 @@ func (r *Relay) Drain(ctx context.Context) (int, error) {
 	err := r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var rows []Event
 		now := r.now()
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-			Where("published_at IS NULL AND parked = ?", false).
-			Order("seq ASC").Limit(r.batch()).Find(&rows).Error; err != nil {
+		q := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
+			Where("published_at IS NULL AND parked = ?", false)
+		if r.PerKey {
+			// Only events that can go now: due, with no earlier event of
+			// their key still waiting out a backoff. So a key that is
+			// backing off cannot fill the batch and starve the others.
+			q = q.Where("next_attempt_at <= ?", now).
+				Where(`NOT EXISTS (SELECT 1 FROM "EventOutbox" w WHERE w."key" = "EventOutbox"."key" AND w.seq < "EventOutbox".seq
+					AND w.published_at IS NULL AND NOT w.parked AND w.next_attempt_at > ?)`, now)
+		}
+		if err := q.Order("seq ASC").Limit(r.batch()).Find(&rows).Error; err != nil {
 			return err
 		}
+		held := map[string]bool{} // PerKey: keys held back in this drain
 		for _, e := range rows {
-			// An event waiting out its backoff holds back everything after it,
-			// so a later event never overtakes an earlier one. Only parked
-			// events are skipped (they need an operator).
+			if r.PerKey && held[e.Key] {
+				continue
+			}
+			// An event waiting out its backoff holds back everything after it
+			// (or, PerKey, everything after it with its key), so a later
+			// event never overtakes an earlier one. Only parked events are
+			// skipped (they need an operator).
 			if e.NextAttemptAt.After(now) {
+				if r.PerKey {
+					held[e.Key] = true
+					continue
+				}
 				break
 			}
 			if perr := r.publish(e); perr != nil {
@@ -189,6 +243,10 @@ func (r *Relay) Drain(ctx context.Context) (int, error) {
 					return err
 				}
 				// Keep order: do not publish later events past a failing one.
+				if r.PerKey {
+					held[e.Key] = true
+					continue
+				}
 				break
 			}
 			t := now
