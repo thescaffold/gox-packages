@@ -2,6 +2,7 @@ package module
 
 import (
 	"io/fs"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -43,11 +44,21 @@ type CoreConfig struct {
 	// with no ttl never expires. Set CleanupInterval in one process only. TTL is in whole seconds.
 	CacheKV bool
 	// AuthorizeWS is the JWT validator for incoming WebSocket connections.
-	// Pass nil to allow all connections.
+	// With none (and no WSHub), the declared hub refuses every connection,
+	// unless WSAllowAnonymous.
 	AuthorizeWS ws.AuthorizeFn
-	// WSHub, when set, is the hub the module declares instead of
-	// ws.New(AuthorizeWS): build it with ws.NewWithConfig for origin checks,
-	// per-room and per-message authorization, presence and an Adapter.
+	// AuthorizeWSJoin decides whether a signed-in client may join a room (the
+	// tenant and membership check). With AuthorizeWS, the declared hub is
+	// ws.NewWithConfig with both. Without it, any signed-in client may join
+	// any room (the original behaviour), and boot logs a warning.
+	AuthorizeWSJoin func(c *ws.Client, namespace, room string) error
+	// WSAllowAnonymous restores the original open hub when AuthorizeWS is
+	// nil: any connection, any room, no principal. Only for a hub that
+	// carries nothing private.
+	WSAllowAnonymous bool
+	// WSHub, when set, is the hub the module declares instead: build it with
+	// ws.NewWithConfig for origin checks, per-room and per-message
+	// authorization, presence and an Adapter.
 	WSHub *ws.WsService
 	// ThrottleTTL/ThrottleLimit configure the global throttler service.
 	ThrottleTTL   time.Duration
@@ -174,12 +185,29 @@ func (m *CoreModule) Boot(_ types.Kernel) error {
 	return nil
 }
 
-// wsHub is the configured hub, or the original one built from AuthorizeWS.
+// wsHub is the hub the module declares (W1: secure by default): WSHub;
+// else, with an authenticator and a room check, ws.NewWithConfig; with an
+// authenticator alone, the original any-room hub (warned); with neither, a
+// hub that refuses every connection, unless WSAllowAnonymous asks for the
+// original open one.
 func (m *CoreModule) wsHub() *ws.WsService {
-	if m.cfg.WSHub != nil {
+	switch {
+	case m.cfg.WSHub != nil:
 		return m.cfg.WSHub
+	case m.cfg.AuthorizeWS == nil && m.cfg.WSAllowAnonymous:
+		return ws.New(nil)
+	case m.cfg.AuthorizeWS == nil:
+		return ws.Closed()
+	case m.cfg.AuthorizeWSJoin == nil:
+		slog.Default().Warn("core: the WebSocket hub lets any signed-in client join any room; set CoreConfig.AuthorizeWSJoin")
+		return ws.New(m.cfg.AuthorizeWS)
 	}
-	return ws.New(m.cfg.AuthorizeWS)
+	h, err := ws.NewWithConfig(ws.Config{Authorize: m.cfg.AuthorizeWS, AuthorizeJoin: m.cfg.AuthorizeWSJoin})
+	if err != nil {
+		slog.Default().Error("core: the WebSocket hub could not be built, so it refuses every connection", "error", err)
+		return ws.Closed()
+	}
+	return h
 }
 
 // seedTranslations caches every .yaml under translations/ in fsys, by its path.

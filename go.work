@@ -15,6 +15,7 @@ use (
 	./libs/prototype
 	./libs/render
 	./libs/spec
+	./libs/telemetry
 	./libs/webhook
 )
 

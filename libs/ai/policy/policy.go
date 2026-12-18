@@ -96,6 +96,7 @@ func Default() Policy {
 	price := func(model string, in, out int64) core.Pricing {
 		return core.Pricing{Model: model, InputPerMTok: in, OutputPerMTok: out, CacheReadPerMTok: in / 10, CacheWritePerMTok: in * 5 / 4}
 	}
+	cached := func(p core.Pricing, read int64) core.Pricing { p.CacheReadPerMTok = read; return p }
 	const a = "anthropic"
 	return Policy{
 		Chains: map[Tier][]ModelRef{
@@ -109,6 +110,14 @@ func Default() Policy {
 			"claude-sonnet-5":  price("claude-sonnet-5", 2_000_000, 10_000_000),
 			"claude-opus-5":    price("claude-opus-5", 5_000_000, 25_000_000),
 			"claude-fable-5-1": price("claude-fable-5-1", 10_000_000, 50_000_000),
+			// The 5.5 and 5.2 releases (list prices of 2026-11-03). Sonnet, Opus
+			// and Fable read the cache at $0.10, $0.20 and $0.20, not a tenth. Haiku
+			// 5.5's price is for prompts up to 100K tokens; longer ones cost
+			// five times as much, which one flat price cannot say.
+			"claude-haiku-5-5":  price("claude-haiku-5-5", 100_000, 500_000),
+			"claude-sonnet-5-5": cached(price("claude-sonnet-5-5", 2_000_000, 10_000_000), 100_000),
+			"claude-opus-5-5":   cached(price("claude-opus-5-5", 4_000_000, 20_000_000), 200_000),
+			"claude-fable-5-2":  cached(price("claude-fable-5-2", 8_000_000, 40_000_000), 200_000),
 		},
 		Frontier: []string{"claude-fable"}, // a family prefix, so a new Fable release is gated from day one
 	}

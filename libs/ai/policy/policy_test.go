@@ -171,8 +171,15 @@ func TestValidate(t *testing.T) {
 
 func TestPriceFallsBackToTheLongestPrefix(t *testing.T) {
 	p := policy.Default()
-	if pr, ok := p.Price("claude-sonnet-5-5"); !ok || pr.InputPerMTok != 2_000_000 {
+	if pr, ok := p.Price("claude-sonnet-5-1"); !ok || pr.InputPerMTok != 2_000_000 {
 		t.Fatalf("%+v %v", pr, ok)
+	}
+	// A point release with its own price is not charged at its family's.
+	if pr, ok := p.Price("claude-opus-5-5"); !ok || pr.InputPerMTok != 4_000_000 || pr.CacheReadPerMTok != 200_000 {
+		t.Fatalf("opus 5.5: %+v %v", pr, ok)
+	}
+	if pr, ok := p.Price("claude-haiku-5-5"); !ok || pr.InputPerMTok != 100_000 || pr.OutputPerMTok != 500_000 {
+		t.Fatalf("haiku 5.5: %+v %v", pr, ok)
 	}
 	if pr, ok := p.Price("claude-haiku-4-5-20251001"); !ok || pr.InputPerMTok != 1_000_000 {
 		t.Fatalf("%+v %v", pr, ok)

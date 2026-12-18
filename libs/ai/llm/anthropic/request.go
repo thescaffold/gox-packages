@@ -90,7 +90,16 @@ func buildBody(info llm.ModelInfo, r llm.ChatRequest, forCount bool) (map[string
 			}
 			body["thinking"] = map[string]any{"type": "adaptive", "display": display}
 		case llm.ThinkingOff:
-			body["thinking"] = map[string]any{"type": "disabled"}
+			switch info.ThinkingOff {
+			case llm.ThinkingOffOmit:
+			case llm.ThinkingOffBetweenTools:
+				// Refused at effort xhigh and max, where the model thinks anyway.
+				if r.Effort != llm.EffortXHigh && r.Effort != llm.EffortMax {
+					body["thinking"] = map[string]any{"type": "between_tools"}
+				}
+			default:
+				body["thinking"] = map[string]any{"type": "disabled"}
+			}
 		}
 	}
 	if info.SupportsEffort && r.Effort != llm.EffortDefault {
