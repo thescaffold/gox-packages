@@ -1,0 +1,4 @@
+github.com/thescaffold/gox-packages/libs/kms v0.2.0 h1:1WsrXrcR14dG32nOI7GbhC2f6rt8Oii2hix7c9ia5WQ=
+github.com/thescaffold/gox-packages/libs/kms v0.2.0/go.mod h1:+b1SgjrfWBdZvs+gYFhSp/lPT345TY5PSw25igoPkQk=
+github.com/thescaffold/gox-packages/libs/licence v0.1.0 h1:P+vOV019j1D06yzu++WlZ6e2INelfMqtNaug/VkzSE0=
+github.com/thescaffold/gox-packages/libs/licence v0.1.0/go.mod h1:fxBM7BkEmUUdK6wAc3c1D+i7sOUT6+z1tm1SUHnyHjA=
