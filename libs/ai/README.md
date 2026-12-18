@@ -13,6 +13,7 @@ The provider-neutral AI runtime for Origine (TRD §6.2). Go, one module, package
 | `policy` | Tiers → model chains, retention and spend constraints, a per-provider circuit breaker and a failover `Router`. |
 | `prompt` | Versioned templates with tenant overrides, override validation, and `WrapUntrusted`. |
 | `agent` | The turn loop: tool dispatch, budgets, cancellation, loop detection, pause and resume. |
+| `pgstore` | Postgres `UsageSink` (idempotent on the event id, with `UsageTotal`), `ResponseCache` (TTL, `SweepCache`) and `PromptStore`/`PromptVersionStore` (workspace override over the platform default; immutable, numbered versions; `Activate`). `database/sql`, any Postgres driver; call `Migrate` at boot. Tests need `AI_TEST_DB_URL`. |
 | `testing` | A scripted fake driver, in-memory ports, and `RunDriverContract`, which every driver must pass. |
 
 ## Rules the code enforces
