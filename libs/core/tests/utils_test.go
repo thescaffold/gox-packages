@@ -85,6 +85,31 @@ func (s *UtilsSuite) TestReference_StartsWithService() {
 	s.T.Expect(strings.HasPrefix(ref, "MYAPP-")).ToEqual(true)
 }
 
+func (s *UtilsSuite) TestReference_ShortOnesAreUnique() {
+	seen := map[string]bool{}
+	for i := 0; i < 2000; i++ {
+		ref := utils.Reference("WS", 16)
+		s.T.Expect(len(ref)).ToEqual(15)
+		s.T.Expect(strings.HasPrefix(ref, "WS-")).ToEqual(true)
+		s.T.Expect(seen[ref]).ToEqual(false)
+		seen[ref] = true
+	}
+	ref := utils.Reference("", 12)
+	s.T.Expect(strings.HasPrefix(ref, "NTX-") && len(ref) == 11).ToEqual(true)
+	s.T.Expect(utils.Reference("", 12) == ref).ToEqual(false)
+}
+
+func (s *UtilsSuite) TestReference_FullFormWhenItFits() {
+	ref := utils.Reference("SVC", 60)
+	s.T.Expect(strings.Count(ref, "-")).ToEqual(5)
+	s.T.Expect(ref).ToEqual(strings.ToUpper(ref))
+}
+
+func (s *UtilsSuite) TestReference_ServiceLongerThanMaxLen() {
+	ref := utils.Reference("AVERYLONGSERVICENAME", 8)
+	s.T.Expect(len(ref)).ToEqual(7)
+}
+
 // --- string ---
 
 func (s *UtilsSuite) TestUCFirst() {
