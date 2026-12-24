@@ -71,6 +71,11 @@ type Server struct {
 	// keeps it, and ListParts lists no ChecksumSHA256, as Ceph RGW before Squid
 	// (Linode Object Storage) does. The body's checksum is still verified.
 	NoPartChecksums bool
+	// RefusePartChecksums: UploadPart answers 501 to x-amz-checksum-sha256 and a completed part
+	// may carry no ChecksumSHA256, as Cloudflare R2 does. Set NoPartChecksums with it.
+	RefusePartChecksums bool
+	// LockObjects: no object is overwritten or deleted once written (a bucket retention lock).
+	LockObjects bool
 }
 
 // New starts a server for one bucket.
@@ -300,6 +305,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "InvalidArgument", "part number must be 1-10000")
 			return
 		}
+		if s.RefusePartChecksums && r.Header.Get("x-amz-checksum-sha256") != "" {
+			fail(w, 501, "NotImplemented", "Header 'x-amz-checksum-sha256' not implemented")
+			return
+		}
 		h := sha256.Sum256(body)
 		got := base64.StdEncoding.EncodeToString(h[:])
 		if c := r.Header.Get("x-amz-checksum-sha256"); c != "" && c != got {
@@ -356,6 +365,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 	case r.Method == http.MethodPost && upID != "":
 		s.completeUpload(w, r, key, upID, body)
+	case r.Method == http.MethodPut && s.LockObjects && s.objects[key] != nil:
+		fail(w, 409, "ObjectLockedByBucketPolicy", "The object is locked by the bucket policy.")
 	case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":
 		s.copy(w, r, key)
 	case r.Method == http.MethodPut:

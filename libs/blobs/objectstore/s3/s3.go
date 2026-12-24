@@ -27,10 +27,13 @@
 //     (Ceph RGW before Squid, e.g. Linode Object Storage) answers none; for it
 //     UploadPart also writes a small marker object holding the part's SHA-256
 //     and ETag under .os-multipart/ (beside the keys, hidden from List), and
-//     the markers go when the upload completes or is aborted.
+//     the markers go when the upload completes or is aborted. Cloudflare R2
+//     refuses the checksum header itself (501): the part is sent again without it,
+//     and later parts go without it.
 //   - An object copied or completed through multipart is re-stamped with its
 //     whole-object SHA-256 by a server-side copy onto itself, so objects are
-//     limited to 5 GiB (the single-copy limit) by default.
+//     limited to 5 GiB (the single-copy limit) by default. Where the bucket's
+//     retention lock refuses the rewrite, Put keeps the object without the stamp.
 package s3
 
 import (
@@ -47,6 +50,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/thescaffold/gox-packages/libs/blobs/objectstore"
@@ -90,6 +94,9 @@ type Store struct {
 	host   string // host used in URLs (bucket-prefixed for virtual-hosted style)
 	path   string // path prefix before the key ("/<bucket>/" or "/")
 	prefix string
+	// noPartSum: the service refuses x-amz-checksum-sha256 on UploadPart (Cloudflare R2 answers
+	// 501 NotImplemented); learned from its first refusal.
+	noPartSum atomic.Bool
 }
 
 var _ objectstore.ObjectStore = (*Store)(nil)
@@ -517,7 +524,11 @@ func (s *Store) Put(ctx context.Context, key string, r io.Reader, opts objectsto
 		return objectstore.ObjectInfo{}, err
 	}
 	if err := s.stamp(ctx, key, sha); err != nil {
-		return objectstore.ObjectInfo{}, err
+		// A bucket with a retention lock (Cloudflare R2) lets nobody rewrite an object, its writer
+		// included. The object is whole; only its SHA-256 stays out of its metadata.
+		if a := asAPI(err); a == nil || a.Code != "ObjectLockedByBucketPolicy" {
+			return objectstore.ObjectInfo{}, err
+		}
 	}
 	return s.infoOf(key, total, sha, opts, created), nil
 }
@@ -720,9 +731,20 @@ func b64sha(hexsum string) string {
 func (s *Store) putPart(ctx context.Context, key, upload string, n int, data []byte, marker bool) (objectstore.PartInfo, error) {
 	h := sha256.Sum256(data)
 	sha := hex.EncodeToString(h[:])
-	hdr := http.Header{}
-	hdr.Set("x-amz-checksum-sha256", b64sha(sha))
-	resp, err := s.do(ctx, http.MethodPut, s.objectURL(key, url.Values{"partNumber": {strconv.Itoa(n)}, "uploadId": {upload}}), hdr, data, sha)
+	send := func(withSum bool) (*http.Response, error) {
+		hdr := http.Header{}
+		if withSum {
+			hdr.Set("x-amz-checksum-sha256", b64sha(sha))
+		}
+		return s.do(ctx, http.MethodPut, s.objectURL(key, url.Values{"partNumber": {strconv.Itoa(n)}, "uploadId": {upload}}), hdr, data, sha)
+	}
+	withSum := !s.noPartSum.Load()
+	resp, err := send(withSum)
+	if a := asAPI(err); withSum && a != nil && a.Status == http.StatusNotImplemented {
+		// The request is signed with the part's SHA-256 all the same, so the service still checks the body.
+		s.noPartSum.Store(true)
+		resp, err = send(false)
+	}
 	if err != nil {
 		return objectstore.PartInfo{}, mapErr(err)
 	}
@@ -831,7 +853,11 @@ func (s *Store) complete(ctx context.Context, key, upload string, parts []object
 		if !ok {
 			return objectstore.ErrInvalidPart
 		}
-		fmt.Fprintf(&b, "<Part><PartNumber>%d</PartNumber><ETag>%s</ETag><ChecksumSHA256>%s</ChecksumSHA256></Part>", p.Number, xmlEscape(rp.etag), rp.sha)
+		fmt.Fprintf(&b, "<Part><PartNumber>%d</PartNumber><ETag>%s</ETag>", p.Number, xmlEscape(rp.etag))
+		if rp.sha != "" {
+			fmt.Fprintf(&b, "<ChecksumSHA256>%s</ChecksumSHA256>", rp.sha)
+		}
+		b.WriteString("</Part>")
 	}
 	b.WriteString("</CompleteMultipartUpload>")
 	h := http.Header{"Content-Type": {"application/xml"}}
