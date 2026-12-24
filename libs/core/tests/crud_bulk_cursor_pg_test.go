@@ -81,14 +81,15 @@ func asJSON(t *testing.T, v, dst any) {
 }
 
 // Both ways a resource can be tenant-scoped must hold: the WorkspaceScoped
-// config, and an entity that requires a tenant (goose RequireTenant).
-func scopedResources(t *testing.T) map[string]func() (*crud.CrudResource[pgNote, noteBody, noteBody], *gsql.Entity[pgNote]) {
-	return map[string]func() (*crud.CrudResource[pgNote, noteBody, noteBody], *gsql.Entity[pgNote]){
-		"WorkspaceScoped": func() (*crud.CrudResource[pgNote, noteBody, noteBody], *gsql.Entity[pgNote]) {
+// config, and an entity that requires a tenant (goose RequireTenant). Each
+// takes the subtest's t, so a missing database skips the subtest, not its parent.
+func scopedResources() map[string]func(t *testing.T) (*crud.CrudResource[pgNote, noteBody, noteBody], *gsql.Entity[pgNote]) {
+	return map[string]func(t *testing.T) (*crud.CrudResource[pgNote, noteBody, noteBody], *gsql.Entity[pgNote]){
+		"WorkspaceScoped": func(t *testing.T) (*crud.CrudResource[pgNote, noteBody, noteBody], *gsql.Entity[pgNote]) {
 			e := pgEntity(t)
 			return res(e, crud.Config[pgNote, noteBody, noteBody]{Name: "Note", WorkspaceScoped: true, ValidateBody: true, BulkLimit: 5}), e
 		},
-		"RequireTenant entity": func() (*crud.CrudResource[pgNote, noteBody, noteBody], *gsql.Entity[pgNote]) {
+		"RequireTenant entity": func(t *testing.T) (*crud.CrudResource[pgNote, noteBody, noteBody], *gsql.Entity[pgNote]) {
 			e := pgEntity(t)
 			e.RequireTenant("workspace_id")
 			return res(e, crud.Config[pgNote, noteBody, noteBody]{Name: "Note", ValidateBody: true, BulkLimit: 5}), e
@@ -97,9 +98,9 @@ func scopedResources(t *testing.T) map[string]func() (*crud.CrudResource[pgNote,
 }
 
 func TestCrudBulk_CrossTenantAndAllOrNothing(t *testing.T) {
-	for name, mk := range scopedResources(t) {
+	for name, mk := range scopedResources() {
 		t.Run(name, func(t *testing.T) {
-			r, e := mk()
+			r, e := mk(t)
 			all := e.AcrossTenants()
 
 			// create: a row naming workspace B is still created in A
@@ -187,9 +188,9 @@ func TestCrudBulk_CrossTenantAndAllOrNothing(t *testing.T) {
 }
 
 func TestCrudCursor_PagesWithoutGapsOrLeaks(t *testing.T) {
-	for name, mk := range scopedResources(t) {
+	for name, mk := range scopedResources() {
 		t.Run(name, func(t *testing.T) {
-			r, e := mk()
+			r, e := mk(t)
 			base := time.Now().UTC().Add(-time.Hour)
 			for i := 0; i < 7; i++ {
 				ts := base.Add(time.Duration(i) * time.Second)
