@@ -77,13 +77,25 @@ url, _ := store.Presign(ctx, info.Key, objectstore.PresignOptions{Filename: "rep
 
 | Variable | Meaning |
 |----------|---------|
-| `BLOBS_BACKEND` | `postgres` (default), `fs`, or `s3` (not built yet — M7-15a) |
+| `BLOBS_BACKEND` | `postgres` (default), `fs`, or `s3` |
 | `BLOBS_MASTER_KEY` | 64 hex characters (32 bytes): root of the envelope-encryption hierarchy (Postgres). Keep it in the secret manager and **back it up — objects cannot be read without it** |
 | `BLOBS_PRESIGN_SECRET` | ≥ 16 characters; signs download URLs |
 | `BLOBS_FS_ROOT` | directory for the `fs` driver |
 | `BLOBS_MAX_OBJECT_SIZE` | per-object cap in bytes (default 100 MiB; larger objects need the S3 backend) |
 | `BLOBS_MAX_CONCURRENT_READS` | open downloads per instance (default 16) |
 | `BLOBS_SCHEMA` | Postgres schema (default `blobs`) |
+| `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | required by `s3`, with `BLOBS_PRESIGN_SECRET`; `Open` names every one that is missing |
+| `S3_ENDPOINT` | scheme and host of an S3-compatible service (`https://minio.example.com`); empty means AWS S3 |
+| `S3_REGION` | default `us-east-1` |
+| `S3_SESSION_TOKEN`, `S3_PREFIX`, `S3_PATH_STYLE` | temporary credentials; a prefix inside the bucket; path-style addressing (always on with an endpoint) |
+
+`S3_*` variables are read only when `BLOBS_BACKEND=s3`. `Open` makes no network call: a wrong key
+or bucket shows on the first request.
+
+`objectstore.DirectGet` and `DirectPut` return the bucket's own expiring URLs, so large files need
+not pass through the host. They answer `ErrNoDirectURL` on the other drivers, and a store confined
+with `ForWorkspace` signs only its own workspace's keys. A direct URL is not audited and cannot be
+single-use; `Presign` still gives the host-served link on every driver.
 
 Pass the Postgres driver a **dedicated, bounded** `*sql.DB` (`SetMaxOpenConns`) so blob
 I/O cannot starve the control plane. Measured: with 16 concurrent 64 MiB downloads
