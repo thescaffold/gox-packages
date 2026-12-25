@@ -1,9 +1,9 @@
+//go:build unix
+
 package transcode
 
 import (
 	"bytes"
-	"context"
-	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -15,14 +15,14 @@ import (
 	"regexp"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
 
 // These tests run the real LibreOffice on documents that try to do more than be
-// printed. Each document is also converted with a profile that allows it, to
-// show that the attempt would work: without that, "nothing happened" would
-// prove nothing.
+// printed. Each is also opened with a profile that allows it, to show that the
+// attempt would work: without that, "nothing happened" would prove nothing.
 
 const odtMime = "application/vnd.oasis.opendocument.text"
 
@@ -50,18 +50,19 @@ func section(href string) string {
 	return `<text:section text:name="s"><text:section-source xlink:href="` + href + `" xlink:type="simple"/><text:p>old</text:p></text:section>`
 }
 
-// permissive converts data with LibreOffice's protections turned off and
-// returns the PDF.
-func permissive(t *testing.T, data []byte) []byte {
+// permissive writes data beside a LibreOffice profile that trusts it, and
+// returns the folder and the command that opens it.
+func permissive(t *testing.T, data []byte, args ...string) (string, *exec.Cmd) {
 	t.Helper()
 	dir := t.TempDir()
 	user := filepath.Join(dir, "profile", "user")
 	if err := os.MkdirAll(user, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	open := `<?xml version="1.0" encoding="UTF-8"?><oor:items xmlns:oor="http://openoffice.org/2001/registry">
-<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>0</value></prop></item>
-<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableActiveContent" oor:op="fuse"><value>false</value></prop></item>
+	const scripting = `<item oor:path="/org.openoffice.Office.Common/Security/Scripting">`
+	open := `<?xml version="1.0" encoding="UTF-8"?><oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+` + scripting + `<prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>0</value></prop></item>
+` + scripting + `<prop oor:name="SecureURL" oor:op="fuse"><value><it>file://` + dir + `</it></value></prop></item>
 <item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item></oor:items>`
 	in := filepath.Join(dir, "in.odt")
 	for n, b := range map[string][]byte{filepath.Join(user, "registrymodifications.xcu"): []byte(open), in: data} {
@@ -69,10 +70,42 @@ func permissive(t *testing.T, data []byte) []byte {
 			t.Fatal(err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "soffice", "-env:UserInstallation=file://"+filepath.Join(dir, "profile"), "--headless", "--norestore", "--convert-to", "pdf:writer_pdf_Export", "--outdir", dir, in)
+	args = append([]string{"-env:UserInstallation=file://" + filepath.Join(dir, "profile"), "--headless", "--norestore", "--nologo", "--nofirststartwizard"}, args...)
+	cmd := exec.CommandContext(t.Context(), "soffice", append(args, in)...)
+	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "HOME="+dir, "SAL_USE_VCLPLUGIN=svp")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
+	return dir, cmd
+}
+
+// wouldWork opens data as a person who trusts it would, until done says that
+// what the document tries has happened.
+func wouldWork(t *testing.T, data []byte, done func() bool) {
+	t.Helper()
+	_, cmd := permissive(t, data)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Cancel()
+		_ = cmd.Wait()
+	}()
+	for end := time.Now().Add(40 * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+		if done() {
+			return
+		}
+	}
+	t.Fatalf("the attempt does not work even when it is allowed, so this test shows nothing: %s", out.String())
+}
+
+// allowed is the PDF of data when LibreOffice trusts it.
+func allowed(t *testing.T, data []byte) []byte {
+	t.Helper()
+	dir, cmd := permissive(t, data, "--convert-to", "pdf:writer_pdf_Export")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v: %s", err, out)
@@ -136,10 +169,7 @@ func TestLibreOffice_RunsNoMacros(t *testing.T) {
 		"Basic/Standard/script-lb.xml": lib + `<library:library xmlns:library="http://openoffice.org/2000/library" library:name="Standard" library:readonly="false" library:passwordprotected="false"><library:element library:name="Module1"/></library:library>`,
 		"Basic/Standard/Module1.xml":   lib + `<script:module xmlns:script="http://openoffice.org/2000/script" script:name="Module1" script:language="StarBasic">Sub Main` + "\nn = FreeFile\nOpen &quot;" + marker + "&quot; For Output As #n\nPrint #n, 1\nClose #n\nEnd Sub</script:module>",
 	})
-	permissive(t, doc)
-	if _, err := os.Stat(marker); err != nil {
-		t.Fatal("the macro does not run even when macros are allowed, so this test shows nothing")
-	}
+	wouldWork(t, doc, func() bool { _, err := os.Stat(marker); return err == nil })
 	_ = os.Remove(marker)
 	newBench(t).pdf(doc)
 	if _, err := os.Stat(marker); err == nil {
@@ -170,10 +200,7 @@ func TestLibreOffice_FetchesNothing(t *testing.T) {
 	}))
 	defer srv.Close()
 	doc := odt(t, "", picture(srv.URL+"/p.png"), nil)
-	permissive(t, doc)
-	if asked.Load() == 0 {
-		t.Fatal("LibreOffice does not fetch the picture even when it may, so this test shows nothing")
-	}
+	wouldWork(t, doc, func() bool { return asked.Load() > 0 })
 	asked.Store(0)
 	if pdf := newBench(t).pdf(doc); asked.Load() != 0 || pictures(pdf) {
 		t.Fatalf("%d requests, picture %v", asked.Load(), pictures(pdf))
@@ -202,8 +229,8 @@ func TestLibreOffice_ReadsNoOtherFiles(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			b.t = t
 			doc := odt(t, "", c.body, nil)
-			if !c.leaked(permissive(t, doc)) {
-				t.Log(fmt.Sprintf("NOTE: %s: LibreOffice does not include it even when it may", name))
+			if !c.leaked(allowed(t, doc)) {
+				t.Log("NOTE: LibreOffice leaves it out of the PDF even when it may include it")
 			}
 			if c.leaked(b.pdf(doc)) {
 				t.Fatal("the PDF holds another file's contents")

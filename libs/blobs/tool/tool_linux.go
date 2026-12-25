@@ -34,7 +34,11 @@ func limit(pid int, l Limits) error {
 		if r.max == 0 {
 			continue
 		}
-		err := unix.Prlimit(pid, r.what, &unix.Rlimit{Cur: r.max, Max: r.max}, nil)
+		hard := r.max
+		if r.what == unix.RLIMIT_CPU {
+			hard++ // at the hard limit it is SIGKILL, which would pass for running out of memory
+		}
+		err := unix.Prlimit(pid, r.what, &unix.Rlimit{Cur: r.max, Max: hard}, nil)
 		if err != nil && !errors.Is(err, unix.ESRCH) { // ESRCH: already finished
 			return err
 		}
