@@ -138,6 +138,29 @@ position is detected, as is any modified byte.
   (Postgres tests skip without it; `BLOBS_TEST_BIG=1` adds the 1 GiB round trip,
   `BLOBS_TEST_LOAD=1` the concurrent-download load test).
 
+## Image versions (`images`)
+
+`images.Store` makes the versions of a picture a page asks for — several widths and a thumbnail,
+in WebP and AVIF, never larger than the original — and writes them beside each other:
+
+```go
+mine, _ := objectstore.ForWorkspace(store, workspaceID)
+set, err := images.Store(ctx, mine, "ws/"+workspaceID+"/up/photo", "ws/"+workspaceID+"/img/photo", images.Options{})
+srcset := set.Srcset(images.AVIF, func(v images.Variant) string { return "/media/" + v.Key })
+```
+
+- JPEG, PNG, GIF (first frame) and WebP are read, by Go's own decoders. HEIC, SVG and TIFF are not.
+- The header is checked against `MaxPixels` (40 million) and `MaxBytes` (25 MiB) before a pixel is
+  decoded. A decode takes up to 8 bytes a pixel, so limit how many run at once.
+- Orientation is applied; every other tag (location, camera, comments) is gone, because each version is
+  made from pixels alone. Colour profiles are dropped too: wide-gamut pictures are read as sRGB.
+- WebP needs `cwebp` and AVIF `avifenc` (libavif 1.0 or later) on the machine; a missing one is reported
+  before any work is done. `images.JPEG` needs neither, and `Options.Encoders` takes your own.
+
+`tool` is how those programs are run, and suits any other that must read an untrusted file: no shell, a
+list of permitted flags, paths confined to a private directory, an empty environment, a time limit, a
+limit on what is written, and on Linux kernel limits and, where the system allows it, no network.
+
 ## Development
 
 ```bash
