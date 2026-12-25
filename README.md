@@ -14,6 +14,7 @@ Shared Go libraries for Goose-based microservices — the Go rewrite of the `ntx
 | [core](libs/core/README.md)       | `github.com/thescaffold/gox-packages/libs/core`    | Auth, CRUD, events, HTTP client, response helpers, utils, image |
 | [flags](libs/flags/README.md)     | `github.com/thescaffold/gox-packages/libs/flags`   | In-memory feature flag management                               |
 | [polylog](libs/polylog/README.md) | `github.com/thescaffold/gox-packages/libs/polylog` | Analytics event tracking (identify/track/message)               |
+| [transcode](libs/transcode/README.md) | `github.com/thescaffold/gox-packages/libs/transcode` | Queue worker: video to HLS, audio, images, documents to PDF |
 
 ## Repository Structure
 

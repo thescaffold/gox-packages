@@ -9,6 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **transcode** — new: a queue worker, with its own container image, that turns video into an HLS ladder with an audio-only rendition, audio into AAC and Opus, pictures into WebP and AVIF, and Office documents into PDF. Jobs are submitted in the caller's transaction and report progress, a result or a reason, and an outbox event
 - **blobs** — `BLOBS_BACKEND=s3` works: `backend.FromEnv` reads `S3_*` and `Open` names every setting that is missing. `objectstore.DirectGet`/`DirectPut` give the bucket's own expiring URLs (`s3.Store.PresignGet` is new) and respect `ForWorkspace`. `images`: widths and a thumbnail in WebP and AVIF, with pixel limits, orientation applied and metadata removed. `tool`: runs a program on an untrusted file
 - **kms** — `Transit` driver for OpenBao and Vault's transit engine (`KMS_DRIVER=transit`): token or Kubernetes auth, a CA file, a namespace header; aad bound through derived keys' context; `Health`, `Login`, `Key` for install checks. `Rewrapper` and `kms.Rewrap` (transit's in-server `rewrap`, else unwrap and wrap), `Chain` (move from one driver to another), `Probe` (a wrap/unwrap round trip that checks the aad binding), `Driver`, and `ErrUnavailable`/`ErrDenied`. Standard library only
 - **blobs** — `S3Provider` now fully implemented with `aws-sdk-go-v2`; supports custom endpoints (MinIO, Wasabi) and static credentials; `BlobsConfig` gains `S3AccessKey` / `S3SecretKey`
