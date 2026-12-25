@@ -120,11 +120,23 @@ func (t *task) probe(ctx context.Context) (media, error) {
 			m.duration = pick(m.duration, number(s.Duration))
 		}
 	}
-	if limit := t.w.maxDuration(); m.duration > limit.Seconds()+1 {
-		return m, fail(FailTooLong, "The recording is longer than the "+limit.String()+" allowed.", nil)
-	}
-	return m, nil
+	return m, t.tooLong(m.duration)
 }
+
+// tooLong checks a length, with a second's grace. It is asked about the source,
+// which may not say how long it is (a browser's own recordings do not) or lie,
+// and again about what came out of it.
+func (t *task) tooLong(seconds float64) error {
+	if limit := t.w.maxDuration(); seconds > limit.Seconds()+1 {
+		return fail(FailTooLong, "The recording is longer than the "+limit.String()+" allowed.", nil)
+	}
+	return nil
+}
+
+// overrun is how much past the longest recording ffmpeg goes before it stops:
+// enough that the result shows the source was too long, even with a picture
+// only every few seconds, so a recording is never cut short in silence.
+const overrun = 30
 
 // number parses a duration; anything odd ("N/A", negative, NaN) is 0.
 func number(s string) float64 {
@@ -149,7 +161,7 @@ func (t *task) disk() int64 { return t.w.maxSource(t.job.Kind) + t.w.maxOutput()
 func (t *task) ffmpeg(ctx context.Context, m media, args []string) error {
 	in := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-y",
 		"-protocol_whitelist", "file", "-format_whitelist", containers,
-		"-max_pixels", strconv.Itoa(t.w.maxPixels()), "-t", strconv.Itoa(int(t.w.maxDuration().Seconds()) + 1)}
+		"-max_pixels", strconv.Itoa(t.w.maxPixels()), "-t", strconv.Itoa(int(t.w.maxDuration().Seconds()) + overrun)}
 	if t.w.Threads > 0 {
 		in = append(in, "-threads", strconv.Itoa(t.w.Threads))
 	}
@@ -191,17 +203,18 @@ type size2 struct {
 // smaller than them all keeps its own size.
 func steps(w, h int) []size2 {
 	short, long := float64(min(w, h)), float64(max(w, h))
-	even := func(v float64) int { return max(2, int(math.Round(v/2))*2) }
+	down := func(v int) int { return max(2, v/2*2) } // H.264 has no odd sizes
+	// Rounded to the nearest even size, but never past the source's own.
+	even := func(v float64, source int) int { return min(max(2, int(math.Round(v/2))*2), down(source)) }
 	var out []size2
 	for _, r := range ladder {
 		f := min(float64(r.height)/short, float64(r.height)*16/9/long)
 		if f > 1 {
 			continue
 		}
-		out = append(out, size2{r, strconv.Itoa(r.height) + "p", even(float64(w) * f), even(float64(h) * f)})
+		out = append(out, size2{r, strconv.Itoa(r.height) + "p", even(float64(w)*f, w), even(float64(h)*f, h)})
 	}
 	if len(out) == 0 {
-		down := func(v int) int { return max(2, v/2*2) }
 		out = append(out, size2{ladder[0], strconv.Itoa(min(w, h)) + "p", down(w), down(h)})
 	}
 	return out
@@ -295,6 +308,10 @@ func (t *task) video(ctx context.Context) (Result, error) {
 			return Result{}, err
 		}
 		sound = &k
+		r.Duration = max(r.Duration, k.duration)
+	}
+	if err := t.tooLong(r.Duration); err != nil {
+		return Result{}, err
 	}
 	if err := t.write("master.m3u8", master(tracks, sound, min(m.channels, 2))); err != nil {
 		return Result{}, err
@@ -324,7 +341,8 @@ func (t *task) audio(ctx context.Context) (Result, error) {
 	if err := t.ffmpeg(ctx, m, args); err != nil {
 		return Result{}, err
 	}
-	// The source may not say how long it is, or lie; the result does not.
+	// The source may not say how long it is, or lie; the result does not, and
+	// probe refuses it if it is too long.
 	t.in = filepath.Join(t.out, "audio.m4a")
 	made, err := t.probe(ctx)
 	if err != nil {

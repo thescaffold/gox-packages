@@ -2,10 +2,14 @@ package transcode
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,7 +145,204 @@ func TestRun_AfterAWorkerDied(t *testing.T) {
 	// A file that kills every worker must not go round for ever.
 	j = b.submit(KindDocument, rtf)
 	b.DB.Model(j).Updates(map[string]any{"status": StatusRunning, "attempt": MaxTries, "tries": MaxTries})
-	b.wantFailed(b.run(j), FailInternal)
+	b.put(j.Root()+"/3/half.pdf", []byte("x"))
+	b.wantFailed(b.run(j), FailInternal) // and nothing left in the bucket
+
+	// Cancelled when its worker was already dead: the queue's next delivery tidies up.
+	j = b.submit(KindDocument, rtf)
+	b.DB.Model(j).Updates(map[string]any{"status": StatusRunning, "attempt": 1, "tries": 1})
+	b.put(j.Root()+"/1/half.pdf", []byte("x"))
+	if err := Cancel(b.DB, "a", j.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.run(j); got.Status != StatusCancelled || len(b.written(j)) != 0 {
+		t.Fatalf("%+v %v", got, b.written(j))
+	}
+}
+
+// lossy is a database that loses the answer to the commit that ends a job: it
+// is done (or, with undone, is not) and then the connection drops. With dead
+// nothing gets through after that.
+type lossy struct {
+	*sql.DB
+	undone, dead bool
+	lost         atomic.Bool
+}
+
+type lossyTx struct {
+	*sql.Tx
+	l    *lossy
+	ends bool // it has written the event
+}
+
+func (l *lossy) BeginTx(ctx context.Context, o *sql.TxOptions) (gorm.ConnPool, error) {
+	if l.dead && l.lost.Load() {
+		return nil, errReset
+	}
+	tx, err := l.DB.BeginTx(ctx, o)
+	return &lossyTx{Tx: tx, l: l}, err
+}
+
+var errReset = errors.New("connection reset by peer")
+
+func (t *lossyTx) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	t.ends = t.ends || strings.Contains(q, `INSERT INTO "EventOutbox"`)
+	return t.Tx.QueryContext(ctx, q, args...)
+}
+
+func (t *lossyTx) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	t.ends = t.ends || strings.Contains(q, `INSERT INTO "EventOutbox"`)
+	return t.Tx.ExecContext(ctx, q, args...)
+}
+
+func (t *lossyTx) Commit() error {
+	if !t.ends || !t.l.lost.CompareAndSwap(false, true) {
+		return t.Tx.Commit()
+	}
+	end := t.Tx.Commit
+	if t.l.undone {
+		end = t.Tx.Rollback
+	}
+	return errors.Join(end(), errReset)
+}
+
+// runLossy does one try with such a database.
+func (b *bench) runLossy(j *Job, l *lossy) error {
+	b.t.Helper()
+	good := b.Worker.DB
+	defer func() { b.Worker.DB = good }()
+	var err error
+	if l.DB, err = good.DB(); err != nil {
+		b.t.Fatal(err)
+	}
+	db := good.Session(&gorm.Session{NewDB: true, Context: b.t.Context()})
+	db.Statement.ConnPool = l
+	b.Worker.DB = db
+	_, err = b.Run(b.t.Context(), j.ID)
+	if !l.lost.Load() {
+		b.t.Fatal("no answer was lost")
+	}
+	return err
+}
+
+func TestRun_KeepsTheFilesWhenTheLastAnswerIsLost(t *testing.T) {
+	b := newBench(t)
+	b.Tools.Soffice, _ = fakeOffice(t)
+	want := func(j *Job, s Status, files string) {
+		t.Helper()
+		if got := b.reload(j); got.Status != s || fmt.Sprint(b.written(j)) != files {
+			t.Fatalf("%+v %v, want %s %s", got, b.written(j), s, files)
+		}
+	}
+	for tries := range MaxTries { // the last one has nobody after it
+		j := b.submit(KindDocument, rtf)
+		b.DB.Model(j).Update("tries", tries)
+		if err := b.runLossy(j, &lossy{}); err != nil {
+			t.Fatal(err)
+		}
+		want(j, StatusDone, "[1/document.pdf]")
+	}
+	if ev := b.events(); fmt.Sprint(ev) != "[transcode.completed transcode.completed transcode.completed]" {
+		t.Fatal(ev)
+	}
+
+	// It did not commit after all: the try failed and leaves nothing.
+	j := b.submit(KindDocument, rtf)
+	if err := b.runLossy(j, &lossy{undone: true}); err == nil {
+		t.Fatal("the queue was told it went well")
+	}
+	want(j, StatusQueued, "[]")
+
+	// The database stays away, so nobody can say. Nothing is deleted until it is back.
+	if err := b.runLossy(j, &lossy{undone: true, dead: true}); err == nil {
+		t.Fatal("the queue was told it went well")
+	}
+	want(j, StatusRunning, "[2/document.pdf]")
+	b.run(j)
+	want(j, StatusDone, "[3/document.pdf]")
+	j = b.submit(KindDocument, rtf)
+	if err := b.runLossy(j, &lossy{dead: true}); err == nil {
+		t.Fatal("the queue was told it went well")
+	}
+	want(j, StatusDone, "[1/document.pdf]")
+	b.run(j)
+	want(j, StatusDone, "[1/document.pdf]")
+}
+
+// Each cancel and retry leaves a message behind. None of them may take the job
+// from the worker that has it, or use up its tries.
+func TestQueue_OneMessagePerRoundCounts(t *testing.T) {
+	b := newBench(t)
+	office, _ := fakeOffice(t)
+	b.Tools.Soffice = program(t, "sleep 1; exec "+office+` "$@"`)
+	b.Concurrency = 5
+	j := b.submit(KindDocument, rtf)
+	for range 4 {
+		if err := errors.Join(Cancel(b.DB, "a", j.ID), Retry(b.DB, "a", j.ID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b.queued() != 5 {
+		t.Fatalf("%d messages", b.queued())
+	}
+	if got := b.work(j); got.Status != StatusDone || got.Tries != 1 || got.Attempt != 1 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestClearTemp_KnowsWhatIsInUse(t *testing.T) {
+	tmp := t.TempDir()
+	w := &Worker{TempDir: tmp}
+	used, done, err := workdir(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-48 * time.Hour)
+	for name, old := range map[string]bool{"transcode-job-left": false, "transcode-new-now": false, "transcode-new-old": true, "transcode-mine": true, "other": true} {
+		p := filepath.Join(tmp, name)
+		if err := os.MkdirAll(filepath.Join(p, "out"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if old {
+			_ = os.Chtimes(p, past, past)
+		}
+	}
+	elsewhere := t.TempDir()
+	if err := os.Symlink(elsewhere, filepath.Join(tmp, "transcode-job-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.ClearTemp(); err != nil {
+		t.Fatal(err)
+	}
+	names := func() (out []string) {
+		left, _ := os.ReadDir(tmp)
+		for _, e := range left {
+			out = append(out, e.Name())
+		}
+		return out
+	}
+	// what a worker just killed left is gone; what is in use, and what is not ours, is not
+	want := []string{"other", filepath.Base(used), "transcode-job-link", "transcode-mine", "transcode-new-now"}
+	slices.Sort(want)
+	if got := names(); !slices.Equal(got, want) {
+		t.Fatalf("%v, want %v", got, want)
+	}
+	if done(); slices.Contains(names(), filepath.Base(used)) {
+		t.Fatal("not removed")
+	}
+}
+
+// A worker killed while converting: its folder goes before the next job starts,
+// however soon that is.
+func TestRun_ClearsAKilledWorkersFolder(t *testing.T) {
+	b := newBench(t) // checks that nothing is left at the end
+	b.Tools.Soffice, _ = fakeOffice(t)
+	if err := os.MkdirAll(filepath.Join(b.TempDir, "transcode-job-1", "out"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.run(b.submit(KindDocument, rtf)); got.Status != StatusDone {
+		t.Fatalf("%+v", got)
+	}
 }
 
 func (b *bench) runWhile(j *Job, during func(cancel context.CancelFunc)) error {

@@ -2,6 +2,9 @@
 // them. It shares the host's database (jobs, queue, outbox) and object store,
 // and is configured by environment variables: see the package's README.
 //
+// As a container's first process it starts itself again as a child and looks
+// after it (supervise), so the image needs no init program.
+//
 // It stops cleanly on SIGTERM: a job it could not finish goes back to the
 // queue, without losing a try.
 package main
@@ -14,7 +17,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -30,6 +32,9 @@ import (
 )
 
 func main() {
+	if os.Getpid() == 1 {
+		os.Exit(supervise())
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Getenv); err != nil && ctx.Err() == nil {
@@ -42,6 +47,9 @@ func run(ctx context.Context, get func(string) string) error {
 	if err := hideSecrets(); err != nil {
 		return fmt.Errorf("protect the environment: %w", err)
 	}
+	if err := exposed("/proc", get); err != nil {
+		return err
+	}
 	c, err := fromEnv(get)
 	if err != nil {
 		return err
@@ -53,8 +61,13 @@ func run(ctx context.Context, get func(string) string) error {
 	if w.Isolate, err = isolation(ctx, c.isolate); err != nil {
 		return err
 	}
-	if err := clearOld(w.TempDir, 24*time.Hour); err != nil {
-		return err
+	if w.TempDir != "" {
+		if err := os.MkdirAll(w.TempDir, 0o700); err != nil {
+			return err
+		}
+	}
+	if err := w.ClearTemp(); err != nil {
+		slog.Warn("transcode-worker: could not clear the temporary folder", "error", err)
 	}
 
 	db, closeDB, err := open(ctx, c.dsn)
@@ -160,24 +173,4 @@ func isolation(ctx context.Context, mode string) (bool, error) {
 	}
 	slog.Warn("transcode-worker: the converters run with network access: this system does not allow isolating them; limit the container's network instead", "error", err)
 	return false, nil
-}
-
-// clearOld removes what a killed worker left in the temporary folder.
-func clearOld(dir string, age time.Duration) error {
-	if dir == "" {
-		dir = os.TempDir()
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	left, err := filepath.Glob(filepath.Join(dir, "transcode-*"))
-	if err != nil {
-		return err
-	}
-	for _, p := range left {
-		if i, err := os.Lstat(p); err == nil && i.IsDir() && time.Since(i.ModTime()) > age {
-			_ = os.RemoveAll(p)
-		}
-	}
-	return nil
 }

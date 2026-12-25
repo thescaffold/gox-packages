@@ -128,7 +128,7 @@ func (w *Worker) handle(ctx context.Context, q *queues.QueueJob) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return w.Run(ctx, m.JobID)
+	return w.run(ctx, m.JobID, m.Round)
 }
 
 // errSuperseded ends a try whose job was cancelled or taken by another worker.
@@ -136,20 +136,30 @@ var errSuperseded = errors.New("transcode: the job was cancelled or taken over")
 
 // Run does one try of a job. An error means the queue should bring the job
 // back; a job that failed for good, was cancelled or is already done is not one.
-func (w *Worker) Run(ctx context.Context, id string) (any, error) {
-	job, err := w.claim(ctx, id)
+func (w *Worker) Run(ctx context.Context, id string) (any, error) { return w.run(ctx, id, anyRound) }
+
+// anyRound takes a job whatever its round.
+const anyRound = -1
+
+func (w *Worker) run(ctx context.Context, id string, round int) (any, error) {
+	job, err := w.claim(ctx, id, round)
 	if err != nil {
 		return nil, err
 	}
 	if job == nil {
+		w.tidy(ctx, id)
 		return map[string]any{"skipped": true}, nil
 	}
 	log := w.log().With("job", job.ID, "workspace", job.WorkspaceID, "kind", job.Kind, "try", job.Tries)
 	if job.Tries > MaxTries {
 		// Every try before this one ended without a word: the worker died, most
 		// likely of this file.
+		w.sweep(ctx, job, job.Attempt)
 		f := &failure{code: FailInternal, reason: "Converting the file stopped unexpectedly, more than once."}
-		return w.failed(ctx, job, f, log)
+		if err := w.fail(ctx, job, f, log); err != nil && !errors.Is(err, errSuperseded) {
+			return nil, err
+		}
+		return map[string]any{"status": StatusFailed, "code": f.code}, nil
 	}
 
 	start := time.Now()
@@ -158,42 +168,84 @@ func (w *Worker) Run(ctx context.Context, id string) (any, error) {
 	after, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer stop()
 	if err == nil {
-		err = w.finish(after, job, res)
-	}
-	if err == nil {
-		log.Info("transcode: done", "took", time.Since(start), "bytes", res.Bytes)
-		w.sweep(after, job, job.Attempt) // earlier tries' leftovers
-		return map[string]any{"status": StatusDone}, nil
+		if err = w.finish(after, job, res); err == nil {
+			log.Info("transcode: done", "took", time.Since(start), "bytes", res.Bytes)
+			w.sweep(after, job, job.Attempt) // earlier tries' leftovers
+			return map[string]any{"status": StatusDone}, nil
+		}
+		if !errors.Is(err, errSuperseded) {
+			return w.unsure(ctx, after, job, err, log)
+		}
 	}
 	w.sweep(after, job, job.Attempt+1) // this try's too
+	out, _, err := w.unfinished(ctx, after, job, err, log)
+	return out, err
+}
 
+// unfinished records a try that did not make it: given back to the queue, or
+// failed for good. settled is nil once the row says so, errSuperseded when the
+// row is no longer this try's, and otherwise what kept it from being written.
+func (w *Worker) unfinished(ctx, after context.Context, job *Job, cause error, log *slog.Logger) (out any, settled, err error) {
 	switch {
-	case errors.Is(err, errSuperseded):
+	case errors.Is(cause, errSuperseded):
 		log.Info("transcode: stopped", "reason", "cancelled or taken over")
-		return map[string]any{"skipped": true}, nil
+		return map[string]any{"skipped": true}, errSuperseded, nil
 	case errors.Is(ctx.Err(), context.Canceled):
 		// The worker is shutting down. That is not the job's fault: give the try back.
-		w.release(after, job, map[string]any{"tries": gorm.Expr("tries - 1")})
-		return nil, ctx.Err()
+		return nil, w.release(after, job, map[string]any{"tries": gorm.Expr("tries - 1")}), ctx.Err()
 	}
-	f := classify(err)
+	f := classify(cause)
 	if f.retry && job.Tries < MaxTries {
-		log.Warn("transcode: will try again", "error", err)
-		w.release(after, job, map[string]any{"failure_code": f.code, "failure_reason": f.reason})
-		return nil, f
+		log.Warn("transcode: will try again", "error", cause)
+		return nil, w.release(after, job, map[string]any{"failure_code": f.code, "failure_reason": f.reason}), f
 	}
-	return w.failed(after, job, f, log)
+	settled = w.fail(after, job, f, log)
+	if settled != nil && !errors.Is(settled, errSuperseded) {
+		return nil, settled, settled // the queue brings it back, and the next try records it
+	}
+	return map[string]any{"status": StatusFailed, "code": f.code}, settled, nil
+}
+
+// unsure ends a try whose files are all uploaded but whose last transaction
+// returned an error: a connection lost at the wrong moment does that to one that
+// committed. The files are the job's result if it did, so nothing is deleted
+// until the row says it did not. Writing to the row first also settles the
+// matter: it waits for the transaction, should the database still be at it.
+func (w *Worker) unsure(ctx, after context.Context, job *Job, cause error, log *slog.Logger) (any, error) {
+	out, settled, err := w.unfinished(ctx, after, job, cause, log)
+	if errors.Is(settled, errSuperseded) {
+		var now Job
+		if settled = w.DB.WithContext(after).Where("id = ?", job.ID).Limit(1).Find(&now).Error; settled == nil {
+			if now.Status == StatusDone && now.Attempt == job.Attempt {
+				log.Info("transcode: done", "error", cause)
+				w.sweep(after, job, job.Attempt)
+				return map[string]any{"status": StatusDone}, nil
+			}
+			out, err = map[string]any{"skipped": true}, nil
+		}
+	}
+	if settled != nil {
+		// Still unknown. The next try, or tidy, removes what turns out to be left over.
+		log.Error("transcode: could not record the end of the job", "error", settled)
+		return nil, cause
+	}
+	w.sweep(after, job, job.Attempt+1)
+	return out, err
 }
 
 // claim marks the job running for this try, or returns nil when there is
-// nothing to do (done, failed, cancelled, deleted).
-func (w *Worker) claim(ctx context.Context, id string) (*Job, error) {
+// nothing to do (done, failed, cancelled, deleted, or queued again since by a
+// message of its own).
+func (w *Worker) claim(ctx context.Context, id string, round int) (*Job, error) {
 	var job *Job
 	err := w.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		now := time.Now().UTC()
-		res := tx.Model(&Job{}).Where("id = ? AND status IN ?", id, []Status{StatusQueued, StatusRunning}).
-			Updates(map[string]any{"status": StatusRunning, "attempt": gorm.Expr("attempt + 1"), "tries": gorm.Expr("tries + 1"),
-				"progress": 0, "started_at": gorm.Expr("COALESCE(started_at, ?)", now), "updated_at": now})
+		q := tx.Model(&Job{}).Where("id = ? AND status IN ?", id, []Status{StatusQueued, StatusRunning})
+		if round != anyRound {
+			q = q.Where("round = ?", round)
+		}
+		res := q.Updates(map[string]any{"status": StatusRunning, "attempt": gorm.Expr("attempt + 1"), "tries": gorm.Expr("tries + 1"),
+			"progress": 0, "started_at": gorm.Expr("COALESCE(started_at, ?)", now), "updated_at": now})
 		if res.Error != nil || res.RowsAffected == 0 {
 			return res.Error
 		}
@@ -203,16 +255,38 @@ func (w *Worker) claim(ctx context.Context, id string) (*Job, error) {
 	return job, err
 }
 
+// tidy removes what a worker that died left of a job that has ended since.
+func (w *Worker) tidy(ctx context.Context, id string) {
+	var j Job
+	if err := w.DB.WithContext(ctx).Where("id = ?", id).Limit(1).Find(&j).Error; err != nil {
+		w.log().Warn("transcode: could not look at an ended job", "job", id, "error", err)
+		return
+	}
+	switch j.Status {
+	case StatusDone:
+		w.sweep(ctx, &j, j.Attempt)
+	case StatusFailed, StatusCancelled:
+		w.sweep(ctx, &j, j.Attempt+1)
+	}
+}
+
 // mine selects the job's row only while this try owns it.
 func (w *Worker) mine(ctx context.Context, tx *gorm.DB, j *Job) *gorm.DB {
 	return tx.WithContext(ctx).Model(&Job{}).Where("id = ? AND attempt = ? AND status = ?", j.ID, j.Attempt, StatusRunning)
 }
 
-func (w *Worker) release(ctx context.Context, j *Job, also map[string]any) {
+// release gives the job back to the queue.
+func (w *Worker) release(ctx context.Context, j *Job, also map[string]any) error {
 	also["status"], also["progress"], also["updated_at"] = StatusQueued, 0, time.Now().UTC()
-	if err := w.mine(ctx, w.DB, j).Updates(also).Error; err != nil {
-		w.log().Error("transcode: could not release the job", "job", j.ID, "error", err)
+	res := w.mine(ctx, w.DB, j).Updates(also)
+	if res.Error != nil {
+		w.log().Error("transcode: could not release the job", "job", j.ID, "error", res.Error)
+		return res.Error
 	}
+	if res.RowsAffected == 0 {
+		return errSuperseded
+	}
+	return nil
 }
 
 func (w *Worker) finish(ctx context.Context, j *Job, r Result) error {
@@ -224,14 +298,11 @@ func (w *Worker) finish(ctx context.Context, j *Job, r Result) error {
 		"failure_code": "", "failure_reason": ""}, Event{Status: StatusDone})
 }
 
-func (w *Worker) failed(ctx context.Context, j *Job, f *failure, log *slog.Logger) (any, error) {
+// fail records that the job failed for good.
+func (w *Worker) fail(ctx context.Context, j *Job, f *failure, log *slog.Logger) error {
 	log.Warn("transcode: failed", "code", f.code, "error", f)
-	err := w.settle(ctx, j, EventFailed, map[string]any{"status": StatusFailed, "failure_code": f.code, "failure_reason": f.reason},
+	return w.settle(ctx, j, EventFailed, map[string]any{"status": StatusFailed, "failure_code": f.code, "failure_reason": f.reason},
 		Event{Status: StatusFailed, FailureCode: f.code, FailureReason: f.reason})
-	if err != nil && !errors.Is(err, errSuperseded) {
-		return nil, err // the queue brings it back, and the next try records it
-	}
-	return map[string]any{"status": StatusFailed, "code": f.code}, nil
 }
 
 // settle writes the job's end and its event together.
@@ -315,14 +386,15 @@ func (w *Worker) attempt(ctx context.Context, j *Job, log *slog.Logger) (Result,
 
 func (w *Worker) convert(ctx context.Context, st objectstore.ObjectStore, j *Job, p *progress) (Result, error) {
 	w.sweep(ctx, j, j.Attempt)
-	dir, err := os.MkdirTemp(w.TempDir, "transcode-")
+	// A worker killed a moment ago may have left as much as this job needs.
+	if err := w.ClearTemp(); err != nil {
+		w.log().Warn("transcode: could not clear the temporary folder", "error", err)
+	}
+	dir, done, err := workdir(w.TempDir)
 	if err != nil {
 		return Result{}, err
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
-	if dir, err = filepath.EvalSymlinks(dir); err != nil { // tools compare real paths
-		return Result{}, err
-	}
+	defer done()
 	t := &task{w: w, job: j, dir: dir, in: filepath.Join(dir, "in"), out: filepath.Join(dir, "out"), p: p}
 	if err := os.Mkdir(t.out, 0o700); err != nil {
 		return Result{}, err

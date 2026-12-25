@@ -1,8 +1,6 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -44,25 +42,5 @@ func TestInstalled_NamesTheMissingProgram(t *testing.T) {
 	w.Kinds = nil
 	if err := installed(w); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestClearOld_LeavesWhatIsInUse(t *testing.T) {
-	dir := t.TempDir()
-	for _, n := range []string{"transcode-old", "transcode-new", "other"} {
-		if err := os.Mkdir(filepath.Join(dir, n), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	past := time.Now().Add(-48 * time.Hour)
-	for _, n := range []string{"transcode-old", "other"} {
-		_ = os.Chtimes(filepath.Join(dir, n), past, past)
-	}
-	if err := clearOld(dir, 24*time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	left, _ := os.ReadDir(dir)
-	if len(left) != 2 || left[0].Name() != "other" || left[1].Name() != "transcode-new" {
-		t.Fatalf("%v", left)
 	}
 }

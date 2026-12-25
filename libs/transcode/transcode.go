@@ -120,6 +120,10 @@ type Job struct {
 	// folder a try writes to and tells a worker that another has taken over.
 	Tries   int `gorm:"not null;default:0" json:"tries"`
 	Attempt int `gorm:"not null;default:0" json:"-"`
+	// Round grows with each Retry. A queue message carries the round it was
+	// sent in, and one from an earlier round is ignored: only one message can
+	// ever start the job.
+	Round int `gorm:"not null;default:0" json:"-"`
 	// FailureCode and FailureReason say why the last try failed, in words fit
 	// for the person who uploaded the file.
 	FailureCode   string          `gorm:"type:varchar(32);not null;default:''" json:"failureCode,omitempty"`
@@ -213,6 +217,7 @@ func Migrate(db *gorm.DB) error {
 			"progress"       int NOT NULL DEFAULT 0,
 			"tries"          int NOT NULL DEFAULT 0,
 			"attempt"        int NOT NULL DEFAULT 0,
+			"round"          int NOT NULL DEFAULT 0,
 			"failure_code"   varchar(32) NOT NULL DEFAULT '',
 			"failure_reason" text NOT NULL DEFAULT '',
 			"result"         jsonb,
@@ -300,10 +305,11 @@ func Submit(tx *gorm.DB, r Request) (*Job, error) {
 // queued follows a change to it.
 type message struct {
 	JobID string `json:"jobId"`
+	Round int    `json:"round"`
 }
 
 func enqueue(tx *gorm.DB, j *Job) error {
-	_, err := queues.NewQueue(tx, nil).Push(QueueName, string(j.Kind), message{JobID: j.ID}, &queues.JobConfig{
+	_, err := queues.NewQueue(tx, nil).Push(QueueName, string(j.Kind), message{JobID: j.ID, Round: j.Round}, &queues.JobConfig{
 		// The row decides when to give up (MaxTries); this only has to allow it.
 		RetryLimit: MaxTries, RetryDelay: 15_000,
 	})
@@ -324,7 +330,8 @@ func Get(db *gorm.DB, workspaceID, id string) (*Job, error) {
 }
 
 // Cancel stops a job that has not finished. One that is running stops within
-// seconds and what it wrote is removed.
+// seconds and what it wrote is removed; if its worker had died, that waits until
+// the queue notices.
 func Cancel(db *gorm.DB, workspaceID, id string) error {
 	now := time.Now().UTC()
 	res := db.Model(&Job{}).Where("workspace_id = ? AND id = ? AND status IN ?", workspaceID, id, []Status{StatusQueued, StatusRunning}).
@@ -342,7 +349,7 @@ func Cancel(db *gorm.DB, workspaceID, id string) error {
 func Retry(tx *gorm.DB, workspaceID, id string) error {
 	return tx.Transaction(func(tx *gorm.DB) error {
 		res := tx.Model(&Job{}).Where("workspace_id = ? AND id = ? AND status IN ?", workspaceID, id, []Status{StatusFailed, StatusCancelled}).
-			Updates(map[string]any{"status": StatusQueued, "tries": 0, "progress": 0, "failure_code": "", "failure_reason": "",
+			Updates(map[string]any{"status": StatusQueued, "round": gorm.Expr("round + 1"), "tries": 0, "progress": 0, "failure_code": "", "failure_reason": "",
 				"finished_at": nil, "updated_at": time.Now().UTC()})
 		if res.Error != nil {
 			return res.Error

@@ -13,7 +13,7 @@ FROM debian:trixie-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates tini \
+        ca-certificates \
         ffmpeg webp libavif-bin \
         libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
         # Metric stand-ins for Calibri, Cambria, Arial and Times, and wide script coverage: without
@@ -32,5 +32,7 @@ USER app
 ENV TRANSCODE_TMP=/work
 WORKDIR /work
 
-# tini reaps what LibreOffice's launcher leaves behind.
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/transcode-worker"]
+# Started directly, without tini or a shell: as the first process the worker reaps what LibreOffice's
+# launcher leaves behind, and a process in front of it would show its environment, with the secrets,
+# to the converters. It refuses to start behind one (docker run --init).
+ENTRYPOINT ["/usr/local/bin/transcode-worker"]

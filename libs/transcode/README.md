@@ -62,7 +62,7 @@ docker run --read-only --tmpfs /tmp -v transcode-work:/work --memory 4g --cpus 2
 | `TRANSCODE_TMP` | folder for work in progress; needs room for the largest source plus `TRANSCODE_MAX_OUTPUT_BYTES` |
 | `TRANSCODE_ISOLATE` | `auto` (default), `on` (refuse to start if it cannot be done), `off`: see below |
 | `TRANSCODE_MAX_VIDEO_BYTES`, `_AUDIO_`, `_IMAGE_`, `_DOCUMENT_` | largest source: 4 GiB, 1 GiB, 25 MiB, 100 MiB |
-| `TRANSCODE_MAX_OUTPUT_BYTES`, `TRANSCODE_MAX_MINUTES`, `TRANSCODE_MAX_PIXELS` | 8 GiB, 360, 40 million |
+| `TRANSCODE_MAX_OUTPUT_BYTES`, `TRANSCODE_MAX_MINUTES`, `TRANSCODE_MAX_PIXELS` | 8 GiB, 360, 40 million. A longer recording fails, also when the file does not say how long it is; it is never cut |
 | `TRANSCODE_MAX_MEMORY_BYTES` | address space per tool, Linux (none; limit the container instead) |
 | `TRANSCODE_FFMPEG`, `_FFPROBE`, `_SOFFICE`, `_CWEBP`, `_AVIFENC` | other paths to the programs |
 
@@ -72,7 +72,8 @@ An app can also run a worker in its own process: `for _, h := range (&transcode.
 memory and a worker that died are tried three times. Each try writes to a folder of its own
 (`<OutputPrefix>/<job ID>/<attempt>/`), the job names the winning one, and the others are removed. A worker that
 lost its job (cancelled, or taken over) notices within seconds, stops and tidies up. On SIGTERM the job goes
-back to the queue without losing a try.
+back to the queue without losing a try. What a killed worker leaves on disk goes before the next job starts:
+each job's folder is locked while in use, so a folder without a lock is known to be left over (`Worker.ClearTemp`).
 
 ## Files from strangers
 
@@ -87,7 +88,12 @@ back to the queue without losing a try.
   the converters run in a network namespace with nothing in it. Docker's default seccomp profile forbids
   that; `auto` then logs a warning and goes on. In that case put the worker on a network that reaches
   only the database and the object store, and in particular no cloud metadata address.
-- On Linux the worker hides its own memory and environment from the programs it runs.
+- On Linux the worker hides its own memory and environment from the programs it runs. It is the container's
+  first process, does an init's work itself, and refuses to start when another process it can read holds the
+  same secrets: do not use `docker run --init` or a wrapper script.
+- All converters run as one user, so one that a hostile file has taken over could read the files other jobs are
+  working on at that moment. Where that matters, run a worker per kind (`TRANSCODE_KINDS`) with
+  `TRANSCODE_CONCURRENCY=1`, so that each container has one file at a time.
 
 Not done: HDR video is not tone-mapped (it looks washed out), and only the first video and first audio track are kept.
 

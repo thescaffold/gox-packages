@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,8 +29,10 @@ func TestSteps_FitTheSourceAndNeverEnlarge(t *testing.T) {
 		{854, 480, "144p=256x144 240p=426x240 360p=640x360"},
 		{640, 480, "144p=192x144 240p=320x240 360p=480x360"},
 		{3440, 1440, "144p=256x108 240p=426x178 360p=640x268 720p=1280x536"}, // wider than 16:9: bounded by its width
-		{101, 75, "75p=100x74"}, // smaller than the smallest
-		{1, 1, "1p=2x2"},        // H.264 has no odd sizes
+		{101, 75, "75p=100x74"},                 // smaller than the smallest
+		{1, 1, "1p=2x2"},                        // H.264 has no odd sizes
+		{321, 240, "144p=192x144 240p=320x240"}, // rounding must not enlarge either
+		{241, 427, "144p=144x256 240p=240x426"},
 		{4000, 2, "144p=256x2 240p=426x2 360p=640x2 720p=1280x2"},
 	} {
 		var got []string
@@ -260,6 +263,116 @@ func TestVideo_CannotReachOtherFilesOrTheNetwork(t *testing.T) {
 	}
 	if hits.Load() != 0 {
 		t.Fatalf("%d requests were made", hits.Load())
+	}
+}
+
+// Scripts and playlists ffmpeg does follow when it is not told otherwise, put
+// straight to each program, past what else would stop them (that a playlist
+// needs its extension, that the probe comes first).
+func TestFFmpeg_FollowsNoOtherFiles(t *testing.T) {
+	needTools(t, "ffmpeg", "ffprobe")
+	var hits atomic.Int32
+	secret := ffmpeg(t, "secret.ts", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10:duration=2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p")
+	inside := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { hits.Add(1); _, _ = w.Write(secret) }))
+	defer inside.Close()
+	const list = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n%s\n#EXT-X-ENDLIST\n"
+	for name, c := range map[string]struct{ file, body, protocols string }{
+		"concat script":             {"in", "ffconcat version 1.0\nfile 'secret.ts'\n", "file"},
+		"playlist of a local file":  {"in.m3u8", fmt.Sprintf(list, "secret.ts"), "file"},
+		"playlist of a web address": {"in.m3u8", fmt.Sprintf(list, inside.URL+"/secret.ts"), "file,http,tcp"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			in := filepath.Join(dir, c.file)
+			for p, data := range map[string][]byte{in: []byte(c.body), filepath.Join(dir, "secret.ts"): secret} {
+				if err := os.WriteFile(p, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Left to itself it reads the other file: the trick works.
+			hits.Store(0)
+			o, err := exec.Command("ffprobe", "-v", "error", "-protocol_whitelist", c.protocols, "-show_entries", "stream=width", "-of", "csv=p=0", "file:"+in).CombinedOutput()
+			if err != nil || !strings.HasPrefix(string(o), "320") || (hits.Load() > 0) != strings.Contains(c.protocols, "http") {
+				t.Fatalf("the control does not work, so this proves nothing: %v %s", err, o)
+			}
+			hits.Store(0)
+			k := &task{w: &Worker{}, job: &Job{Kind: KindVideo}, dir: dir, in: in, out: dir, p: &progress{}}
+			if m, err := k.probe(t.Context()); err == nil || m.video >= 0 {
+				t.Errorf("ffprobe followed it: %+v %v", m, err)
+			}
+			if err := k.ffmpeg(t.Context(), media{}, []string{"-map", "0:0", "-an", "-c:v", "libx264", "-f", "mp4", "made.mp4"}); err == nil {
+				t.Error("ffmpeg followed it")
+			}
+			if i, err := os.Stat(filepath.Join(dir, "made.mp4")); err == nil && i.Size() > 0 {
+				t.Errorf("%d bytes came out", i.Size())
+			}
+			if hits.Load() != 0 {
+				t.Errorf("%d requests were made", hits.Load())
+			}
+		})
+	}
+}
+
+// The second lock on the same door: no upload reaches it while the first holds,
+// so what the programs are told is checked itself.
+func TestFFmpeg_IsToldWhatItMayOpen(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	said := filepath.Join(t.TempDir(), "said")
+	p := program(t, `echo "$*" >> `+said+`; echo '{}'`)
+	k := &task{w: &Worker{Tools: Tools{FFmpeg: p, FFprobe: p}}, job: &Job{Kind: KindVideo}, dir: dir, in: filepath.Join(dir, "in"), out: dir, p: &progress{}}
+	if _, err := k.probe(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.ffmpeg(t.Context(), media{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(said)
+	calls := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(calls) != 2 {
+		t.Fatalf("%q", calls)
+	}
+	for _, c := range calls {
+		// both before the input, or they would not apply to it
+		before, _, _ := strings.Cut(c, "file:"+dir)
+		if !strings.Contains(before, "-protocol_whitelist file ") || !strings.Contains(before, "-format_whitelist "+containers+" ") {
+			t.Errorf("%s", c)
+		}
+	}
+	for _, f := range strings.Split(containers, ",") {
+		switch f {
+		case "hls", "applehttp", "dash", "concat", "sdp", "rtsp", "imf", "image2", "lavfi", "tee", "webm_dash_manifest":
+			t.Errorf("%s reads other files", f)
+		}
+	}
+}
+
+// What a browser records does not say how long it is.
+func TestRecording_OfUnknownLengthIsNotCutShort(t *testing.T) {
+	sine, live := []string{"-f", "lavfi", "-i", "sine=duration=12"}, []string{"-c:a", "libopus", "-f", "webm", "-live", "1"}
+	sound := ffmpeg(t, "in.webm", slices.Concat(sine, live)...)
+	film := ffmpeg(t, "in.webm", slices.Concat(sine, []string{"-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=12", "-c:v", "libvpx", "-deadline", "realtime"}, live)...)
+	b := newBench(t)
+	for kind, src := range map[Kind][]byte{KindAudio: sound, KindVideo: film} {
+		b.Limits = Limits{Duration: 3 * time.Second}
+		b.wantFailed(b.run(b.submit(kind, src)), FailTooLong)
+		b.Limits = Limits{Duration: 12 * time.Second}
+		j := b.run(b.submit(kind, src))
+		if r, err := j.Results(); err != nil || math.Abs(r.Duration-12) > 0.3 {
+			t.Fatalf("%s: %+v", kind, j)
+		}
+	}
+	p := filepath.Join(t.TempDir(), "x.webm")
+	if err := os.WriteFile(p, sound, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := show(t, p, "format=duration"); got != "N/A" {
+		t.Fatalf("the sample says it lasts %s", got)
 	}
 }
 
