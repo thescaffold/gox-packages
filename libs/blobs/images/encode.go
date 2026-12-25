@@ -27,12 +27,14 @@ type Encoder interface {
 type WebPEncoder struct {
 	Path    string // default "cwebp"
 	Quality int    // 1 to 100, default 75
+	TempDir string // default the system's own
 }
 
 // AVIFEncoder runs avifenc (libavif 1.0 or later).
 type AVIFEncoder struct {
 	Path    string // default "avifenc"
 	Quality int    // 1 to 100, default 55
+	TempDir string // default the system's own
 }
 
 // JPEGEncoder needs no program. Transparency becomes white.
@@ -68,7 +70,7 @@ func (e WebPEncoder) Available() error { return available(program(e.Path, "cwebp
 func (e AVIFEncoder) Available() error { return available(program(e.Path, "avifenc")) }
 
 func (e WebPEncoder) Encode(ctx context.Context, img *image.NRGBA, w io.Writer) error {
-	return viaPNG(ctx, img, w, func(in, out string) tool.Cmd {
+	return viaPNG(ctx, e.TempDir, img, w, func(in, out string) tool.Cmd {
 		return tool.Cmd{Path: program(e.Path, "cwebp"), Flags: []string{"-quiet", "-q", "-m", "-metadata", "-o"},
 			Args: []string{"-quiet", "-q", quality(e.Quality, 75), "-m", "4", "-metadata", "none", in, "-o", out}}
 	})
@@ -76,7 +78,7 @@ func (e WebPEncoder) Encode(ctx context.Context, img *image.NRGBA, w io.Writer) 
 
 func (e AVIFEncoder) Encode(ctx context.Context, img *image.NRGBA, w io.Writer) error {
 	q := quality(e.Quality, 55)
-	return viaPNG(ctx, img, w, func(in, out string) tool.Cmd {
+	return viaPNG(ctx, e.TempDir, img, w, func(in, out string) tool.Cmd {
 		return tool.Cmd{Path: program(e.Path, "avifenc"), Flags: []string{"-q", "--qalpha", "-s", "-j", "-d", "-y"},
 			Args: []string{"-q", q, "--qalpha", q, "-s", "6", "-j", "2", "-d", "8", "-y", "420", in, out}}
 	})
@@ -94,8 +96,8 @@ func (e JPEGEncoder) Encode(_ context.Context, img *image.NRGBA, w io.Writer) er
 }
 
 // viaPNG hands the pixels to a program as a PNG and copies what it made to w.
-func viaPNG(ctx context.Context, img *image.NRGBA, w io.Writer, cmd func(in, out string) tool.Cmd) error {
-	dir, err := os.MkdirTemp("", "images-")
+func viaPNG(ctx context.Context, tmp string, img *image.NRGBA, w io.Writer, cmd func(in, out string) tool.Cmd) error {
+	dir, err := os.MkdirTemp(tmp, "images-")
 	if err != nil {
 		return err
 	}

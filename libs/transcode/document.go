@@ -26,7 +26,7 @@ func (t *task) image(ctx context.Context) (Result, error) {
 	o.MaxBytes, o.MaxPixels = t.w.maxSource(KindImage), t.w.maxPixels()
 	if o.Encoders == nil {
 		o.Encoders = map[images.Format]images.Encoder{
-			images.WebP: images.WebPEncoder{Path: t.w.Tools.CWebP}, images.AVIF: images.AVIFEncoder{Path: t.w.Tools.AVIFEnc},
+			images.WebP: images.WebPEncoder{Path: t.w.Tools.CWebP, TempDir: t.dir}, images.AVIF: images.AVIFEncoder{Path: t.w.Tools.AVIFEnc, TempDir: t.dir},
 		}
 	}
 	set, err := images.Generate(ctx, f, o)
