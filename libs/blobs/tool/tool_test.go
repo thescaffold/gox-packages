@@ -33,6 +33,12 @@ func TestRun_RefusesArgumentsItWasNotTold(t *testing.T) {
 		"a file: path elsewhere":    {"file:/etc/passwd"},
 		"a path that climbs out":    {dir + "/../x"},
 		"a neighbour's long prefix": {dir + "x/in"},
+		"a relative path out":       {"../secret"},
+		"one further in":            {"out/../../secret"},
+		"a file: path that climbs":  {"file:../secret"},
+		"climbing behind a prefix":  {"concat:../secret"},
+		"a path behind a prefix":    {"concat:/etc/passwd"},
+		"an address":                {"http://127.0.0.1/x"},
 		"NUL":                       {"a\x00b"},
 	} {
 		if err := tool.Run(t.Context(), tool.Cmd{Path: p, Args: args, Flags: []string{"-ok"}, Dir: dir}); !errors.Is(err, tool.ErrArgument) {
@@ -42,7 +48,7 @@ func TestRun_RefusesArgumentsItWasNotTold(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "ran")); err == nil {
 		t.Fatal("the program ran")
 	}
-	if err := tool.Run(t.Context(), tool.Cmd{Path: p, Args: []string{"-ok", dir + "/in", "rel"}, Flags: []string{"-ok"}, Dir: dir}); err != nil {
+	if err := tool.Run(t.Context(), tool.Cmd{Path: p, Args: []string{"-ok", dir + "/in", "file:" + dir + "/in", "rel", "out/a..b", "pdf:filter", "0:1", "scale=2:2,fps=30"}, Flags: []string{"-ok"}, Dir: dir}); err != nil {
 		t.Fatal(err)
 	}
 }

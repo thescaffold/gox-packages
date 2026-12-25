@@ -2,8 +2,13 @@
 // nobody has vouched for.
 //
 // There is no shell: a program gets an argument vector, and Run refuses a flag
-// the caller did not list and a path outside the job's own directory, so a
+// the caller did not list, a path outside the job's own directory (absolute, or
+// climbing out with "..") and an address ("http://host/x", "concat:/x"), so a
 // mistake in building the arguments cannot become an option an attacker chose.
+// It is a safety net, not knowledge of every program: an argument with a syntax
+// of its own (a filter graph, "@list", a value given to a listed flag as
+// "--flag=value") can name files in ways Run does not see. Never build one from
+// text a stranger wrote.
 // The program sees none of the host's environment (which holds its secrets),
 // runs in its own process group so that everything it started dies with it, and
 // is stopped when it runs too long or writes too much. On Linux it also gets
@@ -20,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,7 +86,7 @@ type Cmd struct {
 	// exactly as written. Anything else beginning with "-" is refused.
 	Flags []string
 	// Dir is the job's private directory: the working directory, HOME and
-	// TMPDIR. Absolute paths in Args must lie in it.
+	// TMPDIR. Paths in Args must lie in it.
 	Dir string
 	// Env adds to the minimal environment ("NAME=value").
 	Env    []string
@@ -116,13 +122,24 @@ func (c Cmd) check() error {
 			}
 			continue
 		}
-		if p := strings.TrimPrefix(a, "file:"); filepath.IsAbs(p) {
+		p := strings.TrimPrefix(a, "file:")
+		if climbs(p) {
+			return fmt.Errorf("%w: a path with \"..\" in it", ErrArgument)
+		}
+		if filepath.IsAbs(p) {
 			if p = filepath.Clean(p); p != dir && !strings.HasPrefix(p, dir+string(filepath.Separator)) {
 				return fmt.Errorf("%w: a path outside the job's directory", ErrArgument)
 			}
+		} else if strings.Contains(p, ":/") || strings.Contains(p, `:\`) {
+			return fmt.Errorf("%w: an address, or a path behind a prefix", ErrArgument)
 		}
 	}
 	return nil
+}
+
+// climbs reports a ".." segment, also behind a prefix ("x:../y").
+func climbs(p string) bool {
+	return slices.Contains(strings.FieldsFunc(p, func(r rune) bool { return strings.ContainsRune(`/\:=,|`, r) }), "..")
 }
 
 // Run runs the program to its end. When ctx ends first the program is killed and
