@@ -29,10 +29,15 @@ import (
 
 const place = "+06.5244+003.3792/" // a location, in the form phones write it
 
+// needTools skips a test whose programs are missing, or fails it when
+// TRANSCODE_TEST_TOOLS=required.
 func needTools(t *testing.T, names ...string) {
 	t.Helper()
 	for _, n := range names {
 		if _, err := exec.LookPath(n); err != nil {
+			if os.Getenv("TRANSCODE_TEST_TOOLS") == "required" {
+				t.Fatalf("%s is not installed", n)
+			}
 			t.Skipf("%s is not installed", n)
 		}
 	}

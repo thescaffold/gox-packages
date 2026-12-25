@@ -1,0 +1,123 @@
+name: Transcode worker
+
+# Builds the worker's image and runs the tests inside it, against its own ffmpeg, encoders and
+# LibreOffice, and with the kernel limits that exist only on Linux.
+on:
+  push:
+    branches: [main, dev, develop, feat/transcode]
+    paths: ["libs/transcode/**", "libs/blobs/**", "libs/outbox/**", ".github/workflows/transcode.yml"]
+  pull_request:
+    paths: ["libs/transcode/**", "libs/blobs/**", "libs/outbox/**", ".github/workflows/transcode.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    services:
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_PASSWORD: postgres }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      CGO_ENABLED: "0"
+      GOWORK: ${{ github.workspace }}/build/go.work
+      PG: postgres://postgres:postgres@127.0.0.1:5432
+      # As the README says to run it.
+      SAFE: --network host --read-only --tmpfs /tmp:exec --memory 4g --pids-limit 512 --cap-drop ALL --security-opt no-new-privileges
+      ISOLATED: --security-opt seccomp=unconfined --security-opt apparmor=unconfined
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: libs/transcode/go.mod
+          cache-dependency-path: libs/*/go.sum
+
+      # The repository's go.work names paths outside the checkout. This one has what the worker needs.
+      - name: Workspace
+        run: |
+          mkdir -p build
+          go work init ./libs/transcode ./libs/blobs ./libs/outbox
+          cp go.work.sum build/go.work.sum
+
+      - name: Build the worker and the tests
+        run: |
+          go vet ./libs/transcode/... ./libs/blobs/tool/... ./libs/blobs/images/...
+          go build -o libs/transcode/build/linux-${{ matrix.arch }}/transcode-worker ./libs/transcode/cmd/transcode-worker
+          mkdir -p build/tests
+          go test -c -o build/tests/transcode ./libs/transcode
+          go test -c -o build/tests/worker ./libs/transcode/cmd/transcode-worker
+          go test -c -o build/tests/tool ./libs/blobs/tool
+          go test -c -o build/tests/images ./libs/blobs/images
+
+      - name: Build the image
+        run: |
+          docker build --platform linux/${{ matrix.arch }} -t transcode-worker libs/transcode
+          docker run --rm --entrypoint sh transcode-worker -c 'id; ffmpeg -version | head -1; soffice --version; cwebp -version | head -1; avifenc --version | head -1'
+          docker image ls transcode-worker
+
+      - name: Databases
+        run: |
+          docker run --rm --network host postgres:17 psql "$PG/postgres" -c 'create database transcode_test' -c 'create database worker_test'
+          # Ubuntu 24.04 stops ordinary users from making namespaces; the isolated runs below need them.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Test inside the image
+        run: |
+          failed=
+          for t in tool images transcode worker; do
+            echo "::group::$t"
+            docker run --rm $SAFE -v "$PWD/build/tests:/tests:ro" --entrypoint "/tests/$t" \
+              -e TRANSCODE_TEST_TOOLS=required -e "TRANSCODE_TEST_DB_URL=$PG/transcode_test" -e "TRANSCODE_WORKER_TEST_DB_URL=$PG/worker_test" \
+              transcode-worker -test.v -test.timeout 15m || failed="$failed $t"
+            echo "::endgroup::"
+          done
+          test -z "$failed" || { echo "::error::failed:$failed"; exit 1; }
+
+      - name: Test network isolation
+        if: always()
+        run: |
+          docker run --rm $SAFE $ISOLATED -v "$PWD/build/tests:/tests:ro" --entrypoint /tests/tool \
+            -e TOOL_TEST_ISOLATION=required transcode-worker -test.v -test.run Isolate
+
+      # The queue tables are there: the worker's own test made them.
+      - name: Run the worker as deployed
+        if: always()
+        run: |
+          start() { # name, docker options...
+            name=$1; shift
+            docker run -d --name "$name" $SAFE -v "work-$name:/work" -e "DATABASE_URL=$PG/worker_test" -e BLOBS_BACKEND=fs -e BLOBS_FS_ROOT=/work/blobs "$@" transcode-worker
+          }
+          ready() { for _ in $(seq 60); do docker logs "$1" 2>&1 | grep -q 'transcode-worker: ready' && return; sleep 1; done; docker logs "$1"; return 1; }
+
+          start plain
+          ready plain
+          docker logs plain
+          docker top plain -eo pid,ppid,user,args
+          # Nothing run as the same user can read the environment of the worker or of its first process.
+          docker exec plain sh -c 'n=0; for p in /proc/[0-9]*; do
+              case "$(cat $p/comm 2>/dev/null)" in transcode-worke*) n=$((n+1)); if cat $p/environ >/dev/null 2>&1; then echo "$p can be read"; exit 1; fi;; esac
+            done; echo "$n processes checked"; test $n -ge 2'
+          docker stop -t 20 plain
+          test "$(docker inspect -f '{{.State.ExitCode}}' plain)" = 0
+
+          start isolated $ISOLATED -e TRANSCODE_ISOLATE=on
+          ready isolated
+          docker logs isolated 2>&1 | grep 'isolated=true'
+
+          # Behind an init program that shows the secrets, it refuses to start.
+          start behind-init --init
+          timeout 60 docker wait behind-init | tee code
+          docker logs behind-init
+          test "$(cat code)" != 0

@@ -106,4 +106,5 @@ TRANSCODE_WORKER_TEST_DB_URL="host=/tmp dbname=transcode_worker_test" go test ./
 ```
 
 The tests convert real samples with the installed `ffmpeg`, `cwebp` and `avifenc` (they skip without them),
-against an in-memory S3. LibreOffice is stood in for by a script.
+against an in-memory S3. Tests of the real LibreOffice skip without `soffice`, and those of the kernel limits run on
+Linux only: `.github/workflows/transcode.yml` runs everything inside the image.
