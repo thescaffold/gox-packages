@@ -415,6 +415,9 @@ func (s *WsService) receive(data []byte) {
 		s.remotePresence(env)
 	case kindPresenceSync:
 		s.remoteSync(env)
+	case kindRecheck:
+		// Off the adapter's goroutine: the join check may wait on a database.
+		go s.recheckLocal(env.Namespace, env.Room)
 	}
 }
 
@@ -712,7 +715,12 @@ func (s *WsService) handleJoin(c *Client, f inFrame) {
 }
 
 func (s *WsService) handleLeave(c *Client, f inFrame) {
-	key := roomKey(f.Namespace, f.Room)
+	s.leave(c, f.Namespace, f.Room, f.ID)
+}
+
+// leave takes c out of a room and tells it, and the others there, so.
+func (s *WsService) leave(c *Client, namespace, room, ref string) {
+	key := roomKey(namespace, room)
 	s.mu.Lock()
 	_, member := c.rooms[key]
 	if set, ok := s.rooms[key]; ok {
@@ -729,10 +737,43 @@ func (s *WsService) handleLeave(c *Client, f inFrame) {
 	s.mu.Unlock()
 
 	if s.configured {
-		s.sendFrame(c, outFrame{Type: "left", Namespace: f.Namespace, Room: f.Room, ID: f.ID})
+		s.sendFrame(c, outFrame{Type: "left", Namespace: namespace, Room: room, ID: ref})
 	}
 	if entry != nil {
-		s.announce(f.Namespace, f.Room, "leave", *entry, "")
+		s.announce(namespace, room, "leave", *entry, "")
+	}
+}
+
+// Recheck asks AuthorizeJoin again for everyone in namespace/room, on every
+// node, and takes out whoever may no longer be there (they get a "left"
+// frame). AuthorizeJoin runs only when a client joins, so call this whenever
+// someone loses access: until then their open socket still hears the room. On
+// this node it is done when Recheck returns. A check that fails for any
+// reason counts as a refusal.
+func (s *WsService) Recheck(namespace, room string) {
+	if !s.configured || s.cfg.AuthorizeJoin == nil {
+		return
+	}
+	s.recheckLocal(namespace, room)
+	if s.cfg.Adapter != nil {
+		_ = s.publish(envelope{Kind: kindRecheck, Namespace: namespace, Room: room})
+	}
+}
+
+func (s *WsService) recheckLocal(namespace, room string) {
+	if s.cfg.AuthorizeJoin == nil {
+		return
+	}
+	s.mu.RLock()
+	in := make([]*Client, 0, len(s.rooms[roomKey(namespace, room)]))
+	for c := range s.rooms[roomKey(namespace, room)] {
+		in = append(in, c)
+	}
+	s.mu.RUnlock()
+	for _, c := range in {
+		if s.cfg.AuthorizeJoin(c, namespace, room) != nil {
+			s.leave(c, namespace, room, "")
+		}
 	}
 }
 
