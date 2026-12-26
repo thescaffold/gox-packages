@@ -36,9 +36,10 @@ func Caller() []types.Middleware {
 var platformAdminRoles = map[string]bool{"root": true, "global-admin": true}
 
 // PlatformAdmin reports whether a verified caller administers the platform: the ROOT_USER_ID
-// account, or a token holding the root or global-admin role (any case, _ or -).
+// account, or a token holding the root or global-admin role (any case, _ or -). A session limited
+// to one workspace (claim "bound") never does.
 func PlatformAdmin(ntx ntxctx.NTXContext) bool {
-	if ntx.UserID == "" {
+	if bound, _ := ntx.User["bound"].(string); ntx.UserID == "" || bound != "" {
 		return false
 	}
 	if root := os.Getenv("ROOT_USER_ID"); root != "" && ntx.UserID == root {

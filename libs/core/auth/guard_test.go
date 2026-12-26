@@ -9,6 +9,7 @@ import (
 	"github.com/awesome-goose/goose/types"
 	ntxctx "github.com/thescaffold/gox-packages/libs/core/context"
 	"github.com/thescaffold/gox-packages/libs/core/security"
+	"github.com/thescaffold/gox-packages/libs/core/utils"
 )
 
 func hasGuard[T any](mws []types.Middleware) bool {
@@ -40,6 +41,9 @@ func TestPlatformAdmin(t *testing.T) {
 		// every self-serve user owns a workspace: that is not platform power
 		{ntxctx.NTXContext{UserID: "u", WorkspaceID: "w", Roles: []any{"owner", "admin"}}, false},
 		{ntxctx.NTXContext{Roles: []any{"root"}}, false},
+		// a session limited to one workspace has no power over the platform
+		{ntxctx.NTXContext{UserID: "root-1", User: utils.KeyValue{"bound": "w"}}, false},
+		{ntxctx.NTXContext{UserID: "u", Roles: []any{"root"}, User: utils.KeyValue{"bound": "w"}}, false},
 	}
 	for i, c := range cases {
 		if got := PlatformAdmin(c.ntx); got != c.want {
