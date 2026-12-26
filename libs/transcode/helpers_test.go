@@ -7,9 +7,11 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -237,12 +239,16 @@ func zipOf(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	var b bytes.Buffer
 	z := zip.NewWriter(&b)
-	for n, body := range files {
+	names := slices.Sorted(maps.Keys(files))
+	if i := slices.Index(names, "mimetype"); i > 0 { // OpenDocument wants it first
+		names = slices.Insert(slices.Delete(names, i, i+1), 0, "mimetype")
+	}
+	for _, n := range names {
 		w, err := z.Create(n)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _ = io.WriteString(w, body)
+		_, _ = io.WriteString(w, files[n])
 	}
 	if err := z.Close(); err != nil {
 		t.Fatal(err)

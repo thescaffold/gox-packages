@@ -7,7 +7,7 @@
 #   CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o build/linux-arm64/transcode-worker ./cmd/transcode-worker
 #   docker buildx build --platform linux/amd64,linux/arm64 -t transcode-worker .
 #
-# Debian trixie: ffmpeg 7.1, LibreOffice 25.2, libavif 1.2 and libwebp 1.5. Rebuild often: these
+# Debian trixie, and whatever ffmpeg, LibreOffice, libavif and libwebp it has. Rebuild often: these
 # programs read files from strangers, and their security fixes arrive through apt.
 FROM debian:trixie-slim
 
