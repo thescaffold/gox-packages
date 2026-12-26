@@ -26,6 +26,7 @@ const (
 	kindEvent        = "event"
 	kindPresence     = "presence"
 	kindPresenceSync = "presence-sync"
+	kindRecheck      = "recheck"
 )
 
 // envelope is what hubs exchange through the Adapter.
