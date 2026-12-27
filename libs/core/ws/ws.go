@@ -370,6 +370,43 @@ func (s *WsService) EmitExcept(namespace, room, event string, payload any, excep
 	return s.route(envelope{Kind: kindEvent, Namespace: namespace, Room: room, Event: event, Payload: raw, Except: exceptClientID})
 }
 
+// Expel takes every connection of subject (the "sub" claim) out of
+// namespace/room, on every node when the hub has an Adapter; each gets a
+// "left" frame and stays connected. A room is checked only when it is joined,
+// so call this when somebody loses the right to be in one, after
+// AuthorizeJoin would already refuse them: otherwise they can join again.
+// Nodes running an older version of this package ignore it.
+func (s *WsService) Expel(namespace, room, subject string) error {
+	if room == "" || subject == "" {
+		return nil
+	}
+	env := envelope{Kind: kindExpel, Namespace: namespace, Room: room, Subject: subject}
+	s.expel(env)
+	if s.cfg.Adapter == nil || !s.configured {
+		return nil
+	}
+	return s.publish(env)
+}
+
+// expel is Expel on this node.
+func (s *WsService) expel(env envelope) {
+	key := roomKey(env.Namespace, env.Room)
+	s.mu.RLock()
+	var out []*Client
+	for c := range s.rooms[key] {
+		out = append(out, c)
+	}
+	s.mu.RUnlock()
+	for _, c := range out {
+		if c.Subject() == env.Subject {
+			s.handleLeave(c, inFrame{Namespace: env.Namespace, Room: env.Room})
+			if !s.configured {
+				s.sendFrame(c, outFrame{Type: "left", Namespace: env.Namespace, Room: env.Room})
+			}
+		}
+	}
+}
+
 // RoomSize is how many connections on this node are in namespace/room.
 func (s *WsService) RoomSize(namespace, room string) int {
 	s.mu.RLock()
@@ -411,6 +448,8 @@ func (s *WsService) receive(data []byte) {
 	switch env.Kind {
 	case kindEvent:
 		s.deliver(env)
+	case kindExpel:
+		s.expel(env)
 	case kindPresence:
 		s.remotePresence(env)
 	case kindPresenceSync:
