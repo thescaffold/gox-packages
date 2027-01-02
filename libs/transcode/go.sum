@@ -28,6 +28,10 @@ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UV
 github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
+github.com/thescaffold/gox-packages/libs/blobs v0.0.12 h1:DQ2ZVe3SG236aOBImKlHDr4TMEOQTQARvi+SlOCplHc=
+github.com/thescaffold/gox-packages/libs/blobs v0.0.12/go.mod h1:+DJwO6DQDZ5geuHI60Glo6o4wQTRrNLXMQuqjAByaqE=
+github.com/thescaffold/gox-packages/libs/outbox v0.0.2 h1:YwylJpcg3XJMu41OoV+4ZCIV1JRtYMxU+yrrkLa3frc=
+github.com/thescaffold/gox-packages/libs/outbox v0.0.2/go.mod h1:K7Jn0Sfi+4oqRPYafzOyLWRLug7YUaizLtNJabmLcoU=
 golang.org/x/image v0.44.0 h1:+tDekMZED9+LrtB3G5xzRggpVh9CARjZqROla3R3R+I=
 golang.org/x/image v0.44.0/go.mod h1:V8K3KE9KKKE+pLpQDOeN18w9oacNSvy1tDOirTu4xtY=
 golang.org/x/sync v0.22.0 h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=

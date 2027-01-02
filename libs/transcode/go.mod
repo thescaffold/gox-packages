@@ -5,7 +5,7 @@ go 1.25.3
 require (
 	github.com/awesome-goose/goose v0.0.39
 	github.com/google/uuid v1.6.0
-	github.com/thescaffold/gox-packages/libs/blobs v0.0.10
+	github.com/thescaffold/gox-packages/libs/blobs v0.0.12
 	github.com/thescaffold/gox-packages/libs/outbox v0.0.2
 	golang.org/x/sync v0.22.0
 	golang.org/x/sys v0.43.0
