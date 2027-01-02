@@ -46,6 +46,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -683,6 +684,24 @@ func (s *Store) PresignPut(ctx context.Context, key, contentType string, ttl tim
 		hdr.Set("Content-Type", contentType)
 	}
 	return presign(http.MethodPut, s.objectURL(key, nil), s.creds, s.cfg.Region, objectstore.ClampTTL(ttl), hdr, s.cfg.Now()), nil
+}
+
+// PresignGet returns a native S3 URL that serves the object, valid for the TTL
+// (clamped to 5–15 minutes), for a client that should read a large file from
+// the bucket itself. Unlike Presign, the host sees no request: it cannot audit
+// the download or honour SingleUse, which is therefore refused.
+func (s *Store) PresignGet(ctx context.Context, key string, opts objectstore.PresignOptions) (string, error) {
+	if opts.SingleUse {
+		return "", errors.New("s3: a native URL cannot be single-use; use Presign")
+	}
+	if _, err := s.Head(ctx, key); err != nil {
+		return "", err
+	}
+	var q url.Values
+	if opts.Filename != "" {
+		q = url.Values{"response-content-disposition": {mime.FormatMediaType("attachment", map[string]string{"filename": opts.Filename})}}
+	}
+	return presign(http.MethodGet, s.objectURL(key, q), s.creds, s.cfg.Region, objectstore.ClampTTL(opts.TTL), nil, s.cfg.Now()), nil
 }
 
 // --- multipart ------------------------------------------------------------

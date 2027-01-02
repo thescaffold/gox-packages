@@ -77,13 +77,25 @@ url, _ := store.Presign(ctx, info.Key, objectstore.PresignOptions{Filename: "rep
 
 | Variable | Meaning |
 |----------|---------|
-| `BLOBS_BACKEND` | `postgres` (default), `fs`, or `s3` (not built yet — M7-15a) |
+| `BLOBS_BACKEND` | `postgres` (default), `fs`, or `s3` |
 | `BLOBS_MASTER_KEY` | 64 hex characters (32 bytes): root of the envelope-encryption hierarchy (Postgres). Keep it in the secret manager and **back it up — objects cannot be read without it** |
 | `BLOBS_PRESIGN_SECRET` | ≥ 16 characters; signs download URLs |
 | `BLOBS_FS_ROOT` | directory for the `fs` driver |
 | `BLOBS_MAX_OBJECT_SIZE` | per-object cap in bytes (default 100 MiB; larger objects need the S3 backend) |
 | `BLOBS_MAX_CONCURRENT_READS` | open downloads per instance (default 16) |
 | `BLOBS_SCHEMA` | Postgres schema (default `blobs`) |
+| `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | required by `s3`, with `BLOBS_PRESIGN_SECRET`; `Open` names every one that is missing |
+| `S3_ENDPOINT` | scheme and host of an S3-compatible service (`https://minio.example.com`); empty means AWS S3 |
+| `S3_REGION` | default `us-east-1` |
+| `S3_SESSION_TOKEN`, `S3_PREFIX`, `S3_PATH_STYLE` | temporary credentials; a prefix inside the bucket; path-style addressing (always on with an endpoint) |
+
+`S3_*` variables are read only when `BLOBS_BACKEND=s3`. `Open` makes no network call: a wrong key
+or bucket shows on the first request.
+
+`objectstore.DirectGet` and `DirectPut` return the bucket's own expiring URLs, so large files need
+not pass through the host. They answer `ErrNoDirectURL` on the other drivers, and a store confined
+with `ForWorkspace` signs only its own workspace's keys. A direct URL is not audited and cannot be
+single-use; `Presign` still gives the host-served link on every driver.
 
 Pass the Postgres driver a **dedicated, bounded** `*sql.DB` (`SetMaxOpenConns`) so blob
 I/O cannot starve the control plane. Measured: with 16 concurrent 64 MiB downloads
@@ -125,6 +137,29 @@ position is detected, as is any modified byte.
 - Run the tests: `BLOBS_TEST_DB_URL="host=… dbname=…" go test ./objectstore/...`
   (Postgres tests skip without it; `BLOBS_TEST_BIG=1` adds the 1 GiB round trip,
   `BLOBS_TEST_LOAD=1` the concurrent-download load test).
+
+## Image versions (`images`)
+
+`images.Store` makes the versions of a picture a page asks for — several widths and a thumbnail,
+in WebP and AVIF, never larger than the original — and writes them beside each other:
+
+```go
+mine, _ := objectstore.ForWorkspace(store, workspaceID)
+set, err := images.Store(ctx, mine, "ws/"+workspaceID+"/up/photo", "ws/"+workspaceID+"/img/photo", images.Options{})
+srcset := set.Srcset(images.AVIF, func(v images.Variant) string { return "/media/" + v.Key })
+```
+
+- JPEG, PNG, GIF (first frame) and WebP are read, by Go's own decoders. HEIC, SVG and TIFF are not.
+- The header is checked against `MaxPixels` (40 million) and `MaxBytes` (25 MiB) before a pixel is
+  decoded. A decode takes up to 8 bytes a pixel, so limit how many run at once.
+- Orientation is applied; every other tag (location, camera, comments) is gone, because each version is
+  made from pixels alone. Colour profiles are dropped too: wide-gamut pictures are read as sRGB.
+- WebP needs `cwebp` and AVIF `avifenc` (libavif 1.0 or later) on the machine; a missing one is reported
+  before any work is done. `images.JPEG` needs neither, and `Options.Encoders` takes your own.
+
+`tool` is how those programs are run, and suits any other that must read an untrusted file: no shell, a
+list of permitted flags, paths confined to a private directory, an empty environment, a time limit, a
+limit on what is written, and on Linux kernel limits and, where the system allows it, no network.
 
 ## Development
 

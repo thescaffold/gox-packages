@@ -57,6 +57,10 @@ func (m *FromClaims) Handle(ctx types.Context) error {
 		if v, ok := claims["permissions"].([]any); ok {
 			ntx.Permissions = v
 		}
+		// The only workspace the session opens, when the host limits it to one.
+		if v, ok := claims["bound"].(string); ok && v != "" {
+			ntx.User = utils.KeyValue{"bound": v}
+		}
 	}
 	ntxctx.Set(ctx, ntx)
 	return nil

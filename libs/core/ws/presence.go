@@ -24,6 +24,7 @@ type Presence struct {
 
 const (
 	kindEvent        = "event"
+	kindExpel        = "expel"
 	kindPresence     = "presence"
 	kindPresenceSync = "presence-sync"
 	kindRecheck      = "recheck"
@@ -41,6 +42,7 @@ type envelope struct {
 	From      string          `json:"from,omitempty"`
 	Presence  *Presence       `json:"presence,omitempty"`
 	Snapshot  []roomMembers   `json:"snapshot,omitempty"`
+	Subject   string          `json:"subject,omitempty"`
 }
 
 type roomMembers struct {

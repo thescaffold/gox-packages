@@ -113,6 +113,7 @@ hub, err := ws.NewWithConfig(ws.Config{
 mux.Handle("/ws", http.HandlerFunc(hub.HandleHTTP))
 hub.Emit("chat", "ws1/c42", "message.created", msg)  // every node
 hub.Presence("chat", "ws1/c42")                       // who is here, every node
+hub.Expel("chat", "ws1/c42", userID)                  // they may not be here any more, every node
 ```
 
 Client frames: `auth`, `join`, `leave`, `publish` (`event`, `payload`, `id`),
